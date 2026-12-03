@@ -2,23 +2,16 @@ package dev.steenbakker.flutter_ble_peripheral.callbacks
 
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseSettings
-import android.os.Handler
-import android.os.Looper
 import dev.steenbakker.flutter_ble_peripheral.handlers.PeripheralStateChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
-import io.flutter.plugin.common.MethodChannel
 
-class PeripheralAdvertisingCallback(private val result: MethodChannel.Result, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertiseCallback() {
+class PeripheralAdvertisingCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertiseCallback() {
     override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
         super.onStartSuccess(settingsInEffect)
         Log.i("FlutterBlePeripheral", "onStartSuccess() mode: ${settingsInEffect.mode}, txPOWER ${settingsInEffect.txPowerLevel}")
-        // The thread this callback arrives on is not part of the contract, and a
-        // result may only be sent from the main thread.
-        Handler(Looper.getMainLooper()).post {
-            result.success(PeripheralBluetoothState.Ready.ordinal)
-        }
+        result.success(PeripheralBluetoothState.Ready.ordinal)
         peripheralStateChangedHandler.publish(PeripheralState.advertising)
     }
 
@@ -52,8 +45,6 @@ class PeripheralAdvertisingCallback(private val result: MethodChannel.Result, pr
                 peripheralStateChangedHandler.publish(PeripheralState.unknown)
             }
         }
-        Handler(Looper.getMainLooper()).post {
-            result.error(errorCode.toString(), statusText, "startAdvertising")
-        }
+        result.error(errorCode.toString(), statusText, "startAdvertising")
     }
 }
