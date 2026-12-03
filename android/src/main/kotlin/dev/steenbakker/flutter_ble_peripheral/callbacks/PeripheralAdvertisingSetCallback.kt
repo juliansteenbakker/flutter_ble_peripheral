@@ -4,17 +4,14 @@ import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import androidx.annotation.RequiresApi
 import dev.steenbakker.flutter_ble_peripheral.handlers.PeripheralStateChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
-import io.flutter.plugin.common.MethodChannel
 
 @RequiresApi(Build.VERSION_CODES.O)
-class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+class PeripheralAdvertisingSetCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
     /**
      * Callback triggered in response to {@link BluetoothLeAdvertiser#startAdvertisingSet}
      * indicating result of the operation. If status is ADVERTISE_SUCCESS, then advertisingSet
@@ -64,15 +61,10 @@ class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result,
             }
 
         }
-        // The thread this callback arrives on is not part of the contract, and a
-        // result may only be sent from the main thread.
-        val message = statusText
-        Handler(Looper.getMainLooper()).post {
-            if (status != ADVERTISE_SUCCESS) {
-                result.error(status.toString(), message, "startAdvertisingSet")
-            } else {
-                result.success(PeripheralBluetoothState.Ready.ordinal)
-            }
+        if (status != ADVERTISE_SUCCESS) {
+            result.error(status.toString(), statusText, "startAdvertisingSet")
+        } else {
+            result.success(PeripheralBluetoothState.Ready.ordinal)
         }
     }
 
