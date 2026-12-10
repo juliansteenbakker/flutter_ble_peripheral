@@ -61,6 +61,20 @@ class FlutterBlePeripheral {
     'dev.steenbakker.flutter_ble_peripheral/ble_subscription_changed',
   );
 
+  // Each channel is listened to once and shared by its getters, since a
+  // second receiveBroadcastStream on the same channel takes over the native
+  // handler and starves the first.
+  late final _mtuEvents = _SharedEventStream(_mtuChangedEventChannel);
+  late final _stateEvents = _SharedEventStream(_stateChangedEventChannel);
+  late final _dataEvents = _SharedEventStream(
+    _dataReceivedEventChannel,
+    remember: false,
+  );
+  late final _subscriptionEvents = _SharedEventStream(
+    _subscriptionChangedEventChannel,
+    keyOf: (dynamic event) => (event as Map)['characteristicUuid'],
+  );
+
   Stream<int>? _mtuState;
   Stream<PeripheralState>? _peripheralState;
   Stream<GattWrite>? _gattWrites;
@@ -488,11 +502,9 @@ class FlutterBlePeripheral {
   /// This is the ATT MTU, which is three bytes larger than the largest payload
   /// a notification can carry.
   Stream<int> get onMtuChanged {
-    _mtuState ??= _mtuChangedEventChannel
-        .receiveBroadcastStream()
-        .cast<int>()
-        .distinct()
-        .map((dynamic event) => event as int);
+    _mtuState ??= _mtuEvents.stream().cast<int>().distinct().map(
+          (dynamic event) => event as int,
+        );
     return _mtuState!;
   }
 
@@ -501,7 +513,7 @@ class FlutterBlePeripheral {
   /// After listening to this Stream, you'll be notified about changes in
   /// peripheral state.
   Stream<PeripheralState>? get onPeripheralStateChanged {
-    _peripheralState ??= _stateChangedEventChannel.receiveBroadcastStream().map(
+    _peripheralState ??= _stateEvents.stream().map(
           (dynamic event) => PeripheralState.values[event as int],
         );
     return _peripheralState!;
@@ -513,7 +525,7 @@ class FlutterBlePeripheral {
   /// Use this over [onDataReceived] where the service serves more than one
   /// characteristic a central can write to.
   Stream<GattWrite> get onGattWrite {
-    _gattWrites ??= _dataReceivedEventChannel.receiveBroadcastStream().map(
+    _gattWrites ??= _dataEvents.stream().map(
           (dynamic event) => GattWrite(
             characteristicUuid:
                 (event as Map)['characteristicUuid'] as String? ?? '',
@@ -529,9 +541,9 @@ class FlutterBlePeripheral {
   /// a characteristic a central may write to. It reports the bytes alone; see
   /// [onGattWrite] for which characteristic they arrived on.
   Stream<Uint8List> get onDataReceived {
-    _dataReceived ??= _dataReceivedEventChannel
-        .receiveBroadcastStream()
-        .map((dynamic event) => (event as Map)['data'] as Uint8List);
+    _dataReceived ??= _dataEvents.stream().map(
+          (dynamic event) => (event as Map)['data'] as Uint8List,
+        );
     return _dataReceived!;
   }
 
@@ -543,8 +555,10 @@ class FlutterBlePeripheral {
   /// See [onCharacteristicSubscriptionChanged] for which characteristic a
   /// central subscribed to.
   Stream<bool> get onSubscriptionChanged {
-    _subscriptionChanged ??= _subscriptionChangedEventChannel
-        .receiveBroadcastStream()
+    // The newest event carries the current anySubscribed, so that one alone
+    // is replayed.
+    _subscriptionChanged ??= _subscriptionEvents
+        .stream(newestOnly: true)
         .map((dynamic event) => (event as Map)['anySubscribed'] as bool)
         .distinct();
     return _subscriptionChanged!;
@@ -556,14 +570,87 @@ class FlutterBlePeripheral {
   /// loses its last one, which is what decides whether [sendData] can deliver
   /// on that one.
   Stream<GattSubscription> get onCharacteristicSubscriptionChanged {
-    _characteristicSubscriptions ??=
-        _subscriptionChangedEventChannel.receiveBroadcastStream().map(
-              (dynamic event) => GattSubscription(
-                characteristicUuid:
-                    (event as Map)['characteristicUuid'] as String? ?? '',
-                subscribed: event['subscribed'] as bool? ?? false,
-              ),
-            );
+    _characteristicSubscriptions ??= _subscriptionEvents.stream().map(
+          (dynamic event) => GattSubscription(
+            characteristicUuid:
+                (event as Map)['characteristicUuid'] as String? ?? '',
+            subscribed: event['subscribed'] as bool? ?? false,
+          ),
+        );
     return _characteristicSubscriptions!;
+  }
+}
+
+/// One native listen on [_channel], shared by every Dart listener.
+///
+/// The native side only sends the current state when it is first listened
+/// to, so a listener that joins later is given the newest event per key
+/// first, unless [_remember] is off.
+class _SharedEventStream {
+  _SharedEventStream(
+    this._channel, {
+    bool remember = true,
+    Object? Function(dynamic event)? keyOf,
+  })  : _remember = remember,
+        _keyOf = keyOf;
+
+  final EventChannel _channel;
+  final bool _remember;
+  final Object? Function(dynamic event)? _keyOf;
+
+  final _listeners = <MultiStreamController<dynamic>>{};
+  // Ordered oldest first, so the last entry is the newest event.
+  final _latest = <Object?, dynamic>{};
+  StreamSubscription<dynamic>? _subscription;
+
+  Stream<dynamic> stream({bool newestOnly = false}) => Stream.multi(
+        (listener) => _onListen(listener, newestOnly: newestOnly),
+        isBroadcast: true,
+      );
+
+  void _onListen(
+    MultiStreamController<dynamic> listener, {
+    required bool newestOnly,
+  }) {
+    final replay = newestOnly && _latest.isNotEmpty
+        ? [_latest.values.last]
+        : _latest.values;
+    listener.onCancel = () async {
+      _listeners.remove(listener);
+      if (_listeners.isNotEmpty) return;
+      // Events are missed while nobody listens, so what was remembered may
+      // be stale by the next listen.
+      _latest.clear();
+      final cancelled = _subscription?.cancel();
+      _subscription = null;
+      await cancelled;
+    };
+    replay.forEach(listener.add);
+    _listeners.add(listener);
+    _subscription ??= _channel.receiveBroadcastStream().listen(
+      _onEvent,
+      onError: (Object error, StackTrace stackTrace) {
+        for (final l in _listeners) {
+          l.addError(error, stackTrace);
+        }
+      },
+      onDone: () {
+        for (final l in _listeners.toList()) {
+          unawaited(l.close());
+        }
+      },
+    );
+  }
+
+  void _onEvent(dynamic event) {
+    if (_remember) {
+      final key = _keyOf?.call(event);
+      _latest
+        ..remove(key)
+        ..[key] = event;
+    }
+    for (final l in _listeners) {
+      l.add(event);
+    }
   }
 }
