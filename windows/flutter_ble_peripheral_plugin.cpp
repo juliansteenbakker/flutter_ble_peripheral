@@ -915,7 +915,24 @@ namespace flutter_ble_peripheral {
         const flutter::MethodCall<flutter::EncodableValue>& method_call,
         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (method_call.method_name().compare("start") == 0) {
+            // Whether this call took down an advertisement that was on air, so a
+            // start that then fails can say nothing is any more.
+            bool replaced = false;
             try {
+                // The payload of a publisher that is on air cannot be swapped out
+                // under it, so a running one is stopped and replaced. Its handler
+                // goes first, or its Stopped would report over the new one.
+                if (bluetoothLEPublisher) {
+                    auto status = bluetoothLEPublisher.Status();
+                    if (status == BluetoothLEAdvertisementPublisherStatus::Started ||
+                        status == BluetoothLEAdvertisementPublisherStatus::Waiting) {
+                        bluetoothLEPublisher.StatusChanged(bluetoothLEPublisherStatusChangedToken);
+                        bluetoothLEPublisher.Stop();
+                        bluetoothLEPublisher = nullptr;
+                        bluetoothLEPublisherStatusChangedToken = {};
+                        replaced = true;
+                    }
+                }
                 if (!bluetoothLEPublisher) {
                     bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
                     bluetoothLEPublisherStatusChangedToken = bluetoothLEPublisher.StatusChanged(
@@ -997,10 +1014,12 @@ namespace flutter_ble_peripheral {
             }
             catch (const InvalidArgument& error) {
                 gatt_request_.reset();
+                if (replaced && !gatt_advertising_) PublishState(PeripheralState::Idle);
                 result->Error("invalid_arguments", error.what());
             }
             catch (...) {
                 gatt_request_.reset();
+                if (replaced && !gatt_advertising_) PublishState(PeripheralState::Idle);
                 result->Error("start_failed", "Failed to start advertising");
             }
         }
