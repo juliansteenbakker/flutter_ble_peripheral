@@ -318,6 +318,16 @@ class FlutterBlePeripheralManager: NSObject {
             return .notSubscribed
         }
 
+        // Core Bluetooth cuts a payload down to what a central takes in one
+        // notification without saying so, so a longer one is refused here.
+        if let maximum = servedCharacteristics[uuid]?.subscribedCentrals?
+            .map(\.maximumUpdateValueLength).min(),
+           data.count > maximum {
+            print("[flutter_ble_peripheral] Cannot send data: \(data.count) bytes, "
+                  + "a subscribed central takes at most \(maximum)")
+            return .tooLarge(maximum: maximum)
+        }
+
         lastSentValues[uuid] = data
         notifyQueues[uuid, default: []].append(data)
         drainNotifyQueue(for: uuid)

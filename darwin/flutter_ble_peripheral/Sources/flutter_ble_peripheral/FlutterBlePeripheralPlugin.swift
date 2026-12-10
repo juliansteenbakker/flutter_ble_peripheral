@@ -348,6 +348,13 @@ public class FlutterBlePeripheralPlugin: NSObject, FlutterPlugin {
                 message: "No central is subscribed to that characteristic",
                 details: nil
             ))
+        case .tooLarge(let maximum):
+            result(FlutterError(
+                code: "SEND_FAILED",
+                message: "The payload is \(flutterData.data.count) bytes; "
+                    + "a subscribed central takes at most \(maximum) per notification",
+                details: nil
+            ))
         }
     }
 }
