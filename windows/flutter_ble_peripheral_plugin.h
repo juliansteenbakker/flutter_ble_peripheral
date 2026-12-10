@@ -163,6 +163,23 @@ namespace flutter_ble_peripheral {
             GattLocalCharacteristic const& characteristic,
             GattWriteRequestedEventArgs const& args);
 
+        // A write a central made, waiting its turn to be handed to Dart.
+        struct ReceivedWrite {
+            winrt::guid uuid;
+            std::vector<uint8_t> data;
+        };
+
+        // Hands writes to Dart in the order Windows raised them: this one, and
+        // any held back waiting for it. An empty `received` only moves the order
+        // on. UI thread.
+        void DeliverWrite(uint64_t sequence, std::optional<ReceivedWrite> received);
+
+        // Numbers each write as it is raised, off the UI thread.
+        std::atomic<uint64_t> write_sequence_{ 0 };
+        // The next write to hand on, and the ones that arrived ahead of it.
+        uint64_t next_write_ = 0;
+        std::map<uint64_t, std::optional<ReceivedWrite>> pending_writes_;
+
         // Reports whether any central is subscribed, and the MTU it negotiated.
         winrt::fire_and_forget OnSubscribersChanged(
             GattLocalCharacteristic const& characteristic,
