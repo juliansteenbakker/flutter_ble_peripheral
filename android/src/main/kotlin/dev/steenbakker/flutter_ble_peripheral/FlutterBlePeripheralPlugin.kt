@@ -543,11 +543,13 @@ class FlutterBlePeripheralPlugin :
     private fun handleIsSubscribed(call: MethodCall, result: MethodChannel.Result) {
         val manager = flutterBlePeripheralManager
         // A uuid asks about one characteristic; without one the answer covers
-        // every characteristic that can notify.
-        val uuid = (call.arguments as? String)?.let { parseServiceUuid(it) }
+        // every characteristic that can notify. A malformed uuid names nothing
+        // served, so it is not subscribed to.
+        val named = call.arguments as? String
+        val uuid = named?.let { runCatching { parseServiceUuid(it) }.getOrNull() }
         val isSubscribed = when {
             manager == null -> false
-            uuid != null -> manager.hasSubscribedDevices(uuid)
+            named != null -> uuid != null && manager.hasSubscribedDevices(uuid)
             else -> manager.hasSubscribedDevices()
         }
         safeResult(result) {
@@ -736,7 +738,14 @@ class FlutterBlePeripheralPlugin :
                 return@safeResult
             }
 
-            val uuid = (arguments["characteristicUuid"] as? String)?.let { parseServiceUuid(it) }
+            val uuid = (arguments["characteristicUuid"] as? String)?.let { named ->
+                try {
+                    parseServiceUuid(named)
+                } catch (e: IllegalArgumentException) {
+                    result.error("INVALID_ARGUMENT", "$named is not a characteristic uuid", null)
+                    return@safeResult
+                }
+            }
 
             Log.i(tag, "Trying to send ${data.size} bytes")
             when (flutterBlePeripheralManager!!.sendData(data, uuid)) {
