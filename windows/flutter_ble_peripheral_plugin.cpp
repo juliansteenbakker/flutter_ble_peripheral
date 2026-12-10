@@ -783,6 +783,7 @@ namespace flutter_ble_peripheral {
         }
         gatt_advertising_ = false;
         gatt_provider_ = nullptr;
+        ForgetSessions();
 
         // Nothing is served any more, so anything that was subscribed is not.
         if (subscription_sink_) {
@@ -802,6 +803,7 @@ namespace flutter_ble_peripheral {
         auto lifetime = alive_;
         auto uuid = characteristic.Uuid();
         auto deferral = args.GetDeferral();
+        TrackSession(args.Session());
         auto request = co_await args.GetRequestAsync();
         if (request && lifetime->load()) {
             // A value longer than the MTU is fetched in pieces, each with a
@@ -836,6 +838,7 @@ namespace flutter_ble_peripheral {
         auto lifetime = alive_;
         auto uuid = characteristic.Uuid();
         auto deferral = args.GetDeferral();
+        TrackSession(args.Session());
         auto request = co_await args.GetRequestAsync();
         if (request) {
             auto reader = DataReader::FromBuffer(request.Value());
@@ -871,6 +874,7 @@ namespace flutter_ble_peripheral {
         for (auto const& client : clients) {
             auto size = static_cast<int>(client.MaxNotificationSize());
             if (mtu == 0 || size < mtu) mtu = size;
+            TrackSession(client.Session());
         }
 
         co_await ui_thread_;
@@ -908,6 +912,86 @@ namespace flutter_ble_peripheral {
         // bytes larger for the ATT header, matching what Android sends.
         if (mtu > 0 && mtu_changed_sink_) {
             mtu_changed_sink_->Success(EncodableValue(mtu + 3));
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TrackSession(GattSession session) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            if (!session) co_return;
+            auto id = session.DeviceId().Id();
+            co_await ui_thread;
+            if (!lifetime->load() || tracked_sessions_.count(id)) co_return;
+
+            // A central that only writes, or exchanges its MTU after it
+            // subscribed, is only heard about through its session.
+            TrackedSession tracked;
+            tracked.session = session;
+            tracked.pdu_token = session.MaxPduSizeChanged(
+                [this, lifetime](GattSession const& sender, IInspectable const&) {
+                    if (!lifetime->load()) return;
+                    PublishMtuAsync(static_cast<int>(sender.MaxPduSize()));
+                });
+            tracked.status_token = session.SessionStatusChanged(
+                [this, lifetime, id](GattSession const&, GattSessionStatusChangedEventArgs const& args) {
+                    if (!lifetime->load() || args.Status() != GattSessionStatus::Closed) return;
+                    ForgetSessionAsync(id);
+                });
+            tracked_sessions_.emplace(id, tracked);
+            // Windows reports the PDU size, which is the ATT MTU Dart reports.
+            if (mtu_changed_sink_) {
+                mtu_changed_sink_->Success(EncodableValue(static_cast<int>(session.MaxPduSize())));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::PublishMtuAsync(int mtu) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await ui_thread;
+            if (lifetime->load() && mtu_changed_sink_) {
+                mtu_changed_sink_->Success(EncodableValue(mtu));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::ForgetSessionAsync(winrt::hstring id) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await ui_thread;
+            if (!lifetime->load()) co_return;
+            auto it = tracked_sessions_.find(id);
+            if (it == tracked_sessions_.end()) co_return;
+            auto tracked = it->second;
+            tracked_sessions_.erase(it);
+            tracked.session.MaxPduSizeChanged(tracked.pdu_token);
+            tracked.session.SessionStatusChanged(tracked.status_token);
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::ForgetSessions() {
+        auto sessions = std::move(tracked_sessions_);
+        tracked_sessions_.clear();
+        for (auto& [_, tracked] : sessions) {
+            try {
+                tracked.session.MaxPduSizeChanged(tracked.pdu_token);
+                tracked.session.SessionStatusChanged(tracked.status_token);
+            }
+            catch (...) {
+                // Already closed.
+            }
         }
     }
 

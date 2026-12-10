@@ -168,6 +168,23 @@ namespace flutter_ble_peripheral {
             GattLocalCharacteristic const& characteristic,
             winrt::Windows::Foundation::IInspectable const& args);
 
+        // Follows the MTU of a central's session from the first time it reads,
+        // writes or subscribes. Called off the UI thread.
+        winrt::fire_and_forget TrackSession(GattSession session);
+        winrt::fire_and_forget PublishMtuAsync(int mtu);
+        winrt::fire_and_forget ForgetSessionAsync(winrt::hstring id);
+
+        // Stops following every session. UI thread.
+        void ForgetSessions();
+
+        struct TrackedSession {
+            GattSession session{ nullptr };
+            winrt::event_token pdu_token{};
+            winrt::event_token status_token{};
+        };
+        // Keyed by the central's device id. UI thread.
+        std::map<winrt::hstring, TrackedSession> tracked_sessions_;
+
         std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> data_received_sink_;
         std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> mtu_changed_sink_;
         std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> subscription_sink_;
