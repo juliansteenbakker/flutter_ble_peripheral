@@ -314,7 +314,8 @@ class FlutterBlePeripheral {
   /// Enable Bluetooth programmatically.
   ///
   /// [askUser] ONLY AVAILABLE ON ANDROID SDK < 33 If set to false, it will
-  /// enable bluetooth without asking user.
+  /// enable bluetooth without asking user. On Android 13 and above that is
+  /// not possible, so `askUser: false` returns `false` while Bluetooth is off.
   ///
   /// On Windows, this uses the Radio API to turn on Bluetooth. The [askUser]
   /// parameter is ignored on Windows.
