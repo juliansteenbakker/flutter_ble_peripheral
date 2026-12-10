@@ -256,8 +256,10 @@ class FlutterBlePeripheral {
   ///
   /// Only Android answers this exactly. CoreBluetooth never reports a bare
   /// connection, so on iOS and macOS a central becomes visible once it
-  /// subscribes, reads or writes. Windows reports subscribers only, so there
-  /// this is the same answer as [isSubscribed].
+  /// subscribes, reads or writes. Nor does it report a disconnect, so a
+  /// central that only read or wrote stays counted until [stop]. Windows
+  /// reports subscribers only, so there this is the same answer as
+  /// [isSubscribed].
   Future<bool> get isConnected async =>
       await _methodChannel.invokeMethod<bool>('isConnected') ?? false;
 

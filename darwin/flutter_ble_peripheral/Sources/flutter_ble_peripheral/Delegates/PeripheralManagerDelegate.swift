@@ -156,9 +156,18 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
 
         guard notifyingUuids.contains(characteristic.uuid) else { return }
 
-        // Remove from subscriptions and connected centrals
         subscriptions[characteristic.uuid]?.remove(central.identifier)
-        connectedCentrals.remove(central.identifier)
+
+        // A central still subscribed to another characteristic is still there.
+        if !subscriptions.values.contains(where: { $0.contains(central.identifier) }) {
+            connectedCentrals.remove(central.identifier)
+        }
+
+        // Payloads still queued were meant for the centrals that left, and would
+        // otherwise go to whoever subscribes next.
+        if subscriptions[characteristic.uuid]?.isEmpty ?? true {
+            notifyQueues[characteristic.uuid] = nil
+        }
         publishSubscription(characteristic.uuid)
 
         let count = subscriptions[characteristic.uuid]?.count ?? 0
@@ -184,6 +193,11 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     ) {
         if let error = error {
             print("[flutter_ble_peripheral] Failed to add service \(service.uuid):", error)
+            // Forgotten, so the next start adds it again rather than taking it
+            // for already served.
+            if service === currentService {
+                clearServedState()
+            }
         } else {
             print("[flutter_ble_peripheral] Serving \(service.uuid)")
         }

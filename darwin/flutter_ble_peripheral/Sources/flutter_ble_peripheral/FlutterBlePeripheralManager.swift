@@ -139,7 +139,7 @@ class FlutterBlePeripheralManager: NSObject {
      and the payload is dropped; the queue is drained again from
      `peripheralManagerIsReadyToUpdateSubscribers`.
      */
-    private var notifyQueues: [CBUUID: [Data]] = [:]
+    var notifyQueues: [CBUUID: [Data]] = [:]
 
     /// The last payload `sendData` was given per characteristic, returned to a
     /// central that reads that one.
@@ -241,10 +241,16 @@ class FlutterBlePeripheralManager: NSObject {
         let serviceUuid = request.serviceUuid
 
         // A restored service is already being served, and adding the same layout a
-        // second time fails, so it is left alone. A different layout replaces it.
+        // second time fails, so it is left alone. A different layout replaces it,
+        // and so does the same uuids with other properties.
         if let existing = currentService {
             let sameLayout = serviceUuid == existing.uuid
                 && Set(request.characteristics.map(\.uuid)) == Set(servedCharacteristics.keys)
+                && request.characteristics.allSatisfy { wanted in
+                    guard let served = servedCharacteristics[wanted.uuid] else { return false }
+                    return served.properties == wanted.coreProperties
+                        && served.permissions == wanted.corePermissions
+                }
             if sameLayout {
                 print("[flutter_ble_peripheral] GATT service \(serviceUuid) is already served")
                 return
@@ -252,9 +258,8 @@ class FlutterBlePeripheralManager: NSObject {
             peripheralManager.remove(existing)
         }
 
-        servedCharacteristics = [:]
-        notifyingUuids = []
-        writableUuids = []
+        // The old service's subscribers and queued payloads do not carry over.
+        clearServedState()
 
         var characteristics: [CBMutableCharacteristic] = []
         for wanted in request.characteristics {
@@ -377,11 +382,27 @@ class FlutterBlePeripheralManager: NSObject {
     func stop() {
         // Drop anything queued, so a pending advertisement cannot start after stop.
         pendingAdvertisement = nil
+        pendingGattService = nil
         peripheralManager.stopAdvertising()
 
         if let service = currentService {
             peripheralManager.remove(service)
         }
+
+        clearServedState()
+
+        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+    }
+
+    /**
+     Forgets the served service and its centrals.
+
+     Dart is told each subscription has ended here, since an unsubscribe Core
+     Bluetooth reports afterwards is for a characteristic no longer served,
+     and is ignored.
+     */
+    func clearServedState() {
+        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
 
         currentService = nil
         servedCharacteristics.removeAll()
@@ -389,11 +410,16 @@ class FlutterBlePeripheralManager: NSObject {
         writableUuids.removeAll()
         subscriptions.removeAll()
         connectedCentrals.removeAll()
-        pendingGattService = nil
         notifyQueues.removeAll()
         lastSentValues.removeAll()
 
-        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+        for uuid in wasSubscribed {
+            subscriptionChangedHandler?.publish(
+                characteristicUuid: uuid,
+                subscribed: false,
+                anySubscribed: false
+            )
+        }
     }
 
     /**
