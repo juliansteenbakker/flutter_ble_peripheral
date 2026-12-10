@@ -500,6 +500,17 @@ class FlutterBlePeripheralPlugin :
                 flutterBlePeripheralManager?.stopAdvertisement(callback)
                 if (advertisingCallback === callback) advertisingCallback = null
             }
+            // Android ends a legacy advertisement when its timeout runs out without
+            // calling back, so the state is moved on here.
+            (arguments["timeout"] as Int?)?.takeIf { it > 0 }?.let { timeout ->
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (advertisingCallback !== callback) return@postDelayed
+                    advertisingCallback = null
+                    if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }, timeout.toLong())
+            }
         }
     }
 

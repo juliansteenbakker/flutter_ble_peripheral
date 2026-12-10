@@ -95,7 +95,13 @@ class PeripheralAdvertisingSetCallback(private val result: StartResult, private 
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingEnabled() status: $advertisingSet, enable $enable, status $status")
         super.onAdvertisingEnabled(advertisingSet, enable, status)
-        peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        if (enable) {
+            peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        } else if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
+            // Android disables the set when its duration or event count runs out.
+            // A connected central outlives the advertisement, so connected stays.
+            peripheralStateChangedHandler.publish(PeripheralState.idle)
+        }
     }
 
     /**
