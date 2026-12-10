@@ -172,38 +172,41 @@ namespace flutter_ble_peripheral {
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::InitializeAsync() {
         auto alive = alive_;
+        // Found into a local and only stored on the UI thread, since a lookup
+        // run again later races the method handler reading the radio.
+        Radio found{ nullptr };
         try {
             auto bluetoothAdapter = co_await BluetoothAdapter::GetDefaultAsync();
             if (bluetoothAdapter) {
-                bluetoothRadio = co_await bluetoothAdapter.GetRadioAsync();
+                found = co_await bluetoothAdapter.GetRadioAsync();
             } else {
                 // Adapter unreachable via default path (e.g. disabled in Device Manager).
                 // Enumerate radios directly so we can distinguish disabled from unsupported.
                 auto radios = co_await Radio::GetRadiosAsync();
                 for (auto const& radio : radios) {
                     if (radio.Kind() == RadioKind::Bluetooth) {
-                        bluetoothRadio = radio;
+                        found = radio;
                         break;
                     }
                 }
             }
-            if (bluetoothRadio) {
-                radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
-            }
         }
         catch (...) {
-            bluetoothRadio = nullptr;
+            found = nullptr;
         }
 
         // Until this has run there is no radio to report on, so a listener that
         // attached in the meantime is still sitting on unknown, and a start() is
         // still waiting on a radio that had not been found yet.
-        auto state = CurrentState();
         try {
             co_await ui_thread_;
             if (!*alive) co_return;
+            if (found && !bluetoothRadio) {
+                bluetoothRadio = found;
+                radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
+            }
             if (!StartPendingAdvertisement()) {
-                PublishState(state);
+                PublishState(CurrentState());
             }
 
             radio_looked_up_ = true;
@@ -217,7 +220,18 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    void FlutterBlePeripheralPlugin::LookUpMissingRadio() {
+        // An adapter that turns up after launch, a dongle plugged in later or a
+        // driver slow at boot, is only found by looking again. The Radio object
+        // itself survives Bluetooth being turned off and on.
+        if (radio_looked_up_ && !bluetoothRadio) {
+            radio_looked_up_ = false;
+            InitializeAsync();
+        }
+    }
+
     void FlutterBlePeripheralPlugin::WhenRadioReady(std::function<void()> work) {
+        LookUpMissingRadio();
         if (radio_looked_up_) {
             work();
             return;
@@ -915,6 +929,7 @@ namespace flutter_ble_peripheral {
         const flutter::MethodCall<flutter::EncodableValue>& method_call,
         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (method_call.method_name().compare("start") == 0) {
+            LookUpMissingRadio();
             try {
                 if (!bluetoothLEPublisher) {
                     bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
