@@ -512,40 +512,48 @@ namespace flutter_ble_peripheral {
     // on the advertisement. Each is a no-op on a build of Windows that predates
     // it, and the calls throw there rather than returning a status, so a failure
     // is swallowed instead of taking the whole advertisement down with it.
+    //
+    // The publisher is reused from one start to the next, so every field is set
+    // each time, back to its default when it was not given; otherwise a setting
+    // from an earlier start would carry over.
     void FlutterBlePeripheralPlugin::ApplyWindowsSettings(const EncodableMap& arguments) {
         if (auto flags = ReadInt(arguments, "windowsflags")) {
             bluetoothLEPublisher.Advertisement().Flags(
                 static_cast<BluetoothLEAdvertisementFlags>(*flags));
         }
+        else {
+            bluetoothLEPublisher.Advertisement().Flags(nullptr);
+        }
 
         // Extended advertising is what lifts the legacy payload limits, so it has
         // to be set before anything that only fits in an extended advertisement.
-        if (ReadBool(arguments, "windowsuseExtendedAdvertisement").value_or(false)) {
-            try {
-                bluetoothLEPublisher.UseExtendedAdvertisement(true);
-            }
-            catch (...) {
-                // Unsupported on this build of Windows.
-            }
+        try {
+            bluetoothLEPublisher.UseExtendedAdvertisement(
+                ReadBool(arguments, "windowsuseExtendedAdvertisement").value_or(false));
+        }
+        catch (...) {
+            // Unsupported on this build of Windows.
         }
 
-        if (auto txPower = ReadInt(arguments, "windowspreferredTransmitPowerLevel")) {
-            try {
+        try {
+            if (auto txPower = ReadInt(arguments, "windowspreferredTransmitPowerLevel")) {
                 bluetoothLEPublisher.PreferredTransmitPowerLevelInDBm(
                     static_cast<std::int16_t>(*txPower));
             }
-            catch (...) {
-                // Unsupported on this build of Windows.
+            else {
+                bluetoothLEPublisher.PreferredTransmitPowerLevelInDBm(nullptr);
             }
         }
+        catch (...) {
+            // Unsupported on this build of Windows.
+        }
 
-        if (ReadBool(arguments, "includeTxPowerLevel").value_or(false)) {
-            try {
-                bluetoothLEPublisher.IncludeTransmitPowerLevel(true);
-            }
-            catch (...) {
-                // Unsupported on this build of Windows.
-            }
+        try {
+            bluetoothLEPublisher.IncludeTransmitPowerLevel(
+                ReadBool(arguments, "includeTxPowerLevel").value_or(false));
+        }
+        catch (...) {
+            // Unsupported on this build of Windows.
         }
     }
 
