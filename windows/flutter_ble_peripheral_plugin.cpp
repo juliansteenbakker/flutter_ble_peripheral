@@ -1128,10 +1128,27 @@ namespace flutter_ble_peripheral {
                     return;
                 }
 
-                if (entry->characteristic.SubscribedClients().Size() == 0) {
+                auto clients = entry->characteristic.SubscribedClients();
+                if (clients.Size() == 0) {
                     result->Error(
                         "SEND_FAILED",
                         "No central is subscribed to that characteristic");
+                    return;
+                }
+                // Windows would cut a longer payload short for the central that
+                // takes the least, so it is refused instead, as Android and
+                // Apple refuse it.
+                size_t limit = 0;
+                for (auto const& client : clients) {
+                    auto size = static_cast<size_t>(client.MaxNotificationSize());
+                    if (limit == 0 || size < limit) limit = size;
+                }
+                if (bytes->size() > limit) {
+                    result->Error(
+                        "SEND_FAILED",
+                        "The payload is " + std::to_string(bytes->size()) +
+                            " bytes, more than the " + std::to_string(limit) +
+                            " a subscribed central takes");
                     return;
                 }
 
@@ -1144,8 +1161,9 @@ namespace flutter_ble_peripheral {
                 writer.WriteBytes(*bytes);
                 // Windows queues this itself, so there is no backpressure to
                 // handle the way Android and Apple need it.
-                target.NotifyValueAsync(writer.DetachBuffer());
-                result->Success();
+                SendDataAsync(target, writer.DetachBuffer(),
+                    std::make_shared<std::unique_ptr<flutter::MethodResult<EncodableValue>>>(
+                        std::move(result)));
             }
             catch (...) {
                 result->Error("SEND_FAILED", "Failed to notify the subscribed centrals");
@@ -1232,6 +1250,47 @@ namespace flutter_ble_peripheral {
         }
         else {
             result->NotImplemented();
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::SendDataAsync(
+        GattLocalCharacteristic characteristic, IBuffer value,
+        std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        // Answered once every subscribed central has taken the notification or
+        // failed to, rather than as soon as it was queued.
+        size_t failed = 0;
+        size_t sent = 0;
+        bool threw = false;
+        try {
+            auto results = co_await characteristic.NotifyValueAsync(value);
+            for (auto const& client_result : results) {
+                sent++;
+                if (client_result.Status() != GattCommunicationStatus::Success) failed++;
+            }
+        }
+        catch (...) {
+            threw = true;
+        }
+
+        try {
+            co_await ui_thread;
+            if (!*alive || !*result) co_return;
+            if (threw) {
+                (*result)->Error("SEND_FAILED", "Failed to notify the subscribed centrals");
+            }
+            else if (failed > 0) {
+                (*result)->Error("SEND_FAILED",
+                    std::to_string(failed) + " of " + std::to_string(sent) +
+                        " subscribed centrals did not take the notification");
+            }
+            else {
+                (*result)->Success();
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 

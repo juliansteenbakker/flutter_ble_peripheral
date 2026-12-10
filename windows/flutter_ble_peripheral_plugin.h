@@ -144,6 +144,11 @@ namespace flutter_ble_peripheral {
         winrt::fire_and_forget StartGattServerAndAdvertise(
             std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
 
+        // Notifies the subscribed centrals and answers sendData with how that went.
+        winrt::fire_and_forget SendDataAsync(
+            GattLocalCharacteristic characteristic, IBuffer value,
+            std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
+
         // Whether anything is on air, from either the publisher or the service.
         bool IsAdvertising() const;
 
