@@ -201,6 +201,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v7
 
+      # Newer Windows runner images ship without unzip, which flutter-action
+      # needs whenever the Flutter cache misses.
+      - name: Install unzip
+        if: runner.os == 'Windows'
+        run: choco install unzip -y --no-progress
+
       - name: Set Up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -313,6 +319,9 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
+
+      - name: Install unzip
+        run: choco install unzip -y --no-progress
 
       - name: Set Up Flutter
         uses: subosito/flutter-action@v2
