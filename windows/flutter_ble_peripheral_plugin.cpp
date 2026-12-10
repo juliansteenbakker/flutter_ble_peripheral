@@ -1542,10 +1542,12 @@ namespace flutter_ble_peripheral {
             co_await ui_thread_;
             if (!*alive) co_return;
 
-            // A radio going down takes the service advertisement with it, which
-            // the provider does not report.
+            // A radio going down takes the service and its centrals with it,
+            // which the provider does not report, so the service is dropped here
+            // the way Android and Apple drop theirs. A start held back while the
+            // radio is off keeps its request and builds it again.
             if (radioState != RadioState::On) {
-                gatt_advertising_ = false;
+                StopGattServer();
             }
 
             if (!StartPendingAdvertisement()) {
