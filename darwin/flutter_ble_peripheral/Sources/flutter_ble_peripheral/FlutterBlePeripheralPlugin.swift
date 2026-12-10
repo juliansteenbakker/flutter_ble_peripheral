@@ -233,7 +233,7 @@ public class FlutterBlePeripheralPlugin: NSObject, FlutterPlugin {
      - Parameter result: The Flutter result callback used to send back operation state.
      */
     private func stopPeripheral(_ result: @escaping FlutterResult) {
-        flutterBlePeripheralManager.answerWaitingStart(FlutterError(
+        flutterBlePeripheralManager.supersedeStarts(with: FlutterError(
             code: "start_cancelled",
             message: "Stopped before the advertisement started",
             details: nil

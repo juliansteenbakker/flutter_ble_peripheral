@@ -67,6 +67,8 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: (any Error)?) {
         print("[flutter_ble_peripheral] didStartAdvertising:", error ?? "success")
 
+        guard finishStartInFlight(started: error == nil) else { return }
+
         if let error = error {
             // Nothing went on air, so the state goes back to where it was before
             // the start, as it does on Android.
