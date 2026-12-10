@@ -663,6 +663,12 @@ namespace flutter_ble_peripheral {
         StopGattServer();
         auto token = ++gatt_token_;
 
+        // Windows has never been seen to leave the build hanging, but nothing
+        // promises it, so whichever of the build and the timeout ends first
+        // answers, the way Android and Apple bound their starts.
+        auto settled = std::make_shared<bool>(false);
+        TimeOutGattBuild(token, settled, result);
+
         bool served = false;
         try {
             served = co_await CreateGattServer(
@@ -675,7 +681,8 @@ namespace flutter_ble_peripheral {
         }
 
         co_await ui_thread_;
-        if (!lifetime->load()) co_return;
+        if (!lifetime->load() || *settled) co_return;
+        *settled = true;
 
         // There is no result to answer when the radio came up on its own and the
         // held advertisement is being issued rather than a start() waiting on it.
@@ -712,6 +719,45 @@ namespace flutter_ble_peripheral {
             StopGattServer();
             gatt_request_.reset();
             if (answer) answer->Error("start_failed", "Failed to start advertising");
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutGattBuild(
+        uint32_t token, std::shared_ptr<bool> settled,
+        std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await winrt::resume_after(kGattBuildTimeout);
+            co_await ui_thread;
+            if (!*alive || *settled) co_return;
+            *settled = true;
+
+            auto* answer = (result && *result) ? result->get() : nullptr;
+            if (token != gatt_token_) {
+                // Replaced while building, the same as the build would answer it.
+                if (answer) {
+                    if (gatt_request_) {
+                        answer->Success(static_cast<int>(BluetoothPeripheralState::Ready));
+                    }
+                    else {
+                        answer->Error(
+                            "start_cancelled", "Stopped before the GATT service came up");
+                    }
+                }
+                co_return;
+            }
+
+            // Takes the token too, so a build that finishes later stays down.
+            StopGattServer();
+            gatt_request_.reset();
+            if (answer) {
+                answer->Error("ADVERTISE_TIMEOUT",
+                    "Windows did not finish building the GATT service within 3000 ms");
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 
