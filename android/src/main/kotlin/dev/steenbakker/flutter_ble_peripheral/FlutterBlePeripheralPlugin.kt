@@ -415,6 +415,11 @@ class FlutterBlePeripheralPlugin :
             }
         }
 
+        // Read before the running advertisement is stopped, so a request that
+        // cannot be served leaves it alone.
+        val gattService = readGattService(arguments)
+        if (gattService != null) startResult.awaitService()
+
         // Check if we should use the advertiseSet method instead of advertise
         if (arguments["advertiseSet"] as Boolean? == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 
@@ -475,7 +480,18 @@ class FlutterBlePeripheralPlugin :
             val callback = PeripheralAdvertisingSetCallback(startResult, peripheralStateChangedHandler)
 
             flutterBlePeripheralManager!!.startSet(advertiseData.build(), advertiseSettingsSet.build(), advertiseResponseData?.build(), periodicAdvertiseData?.build(), periodicAdvertiseDataSettings?.build(),
-                maxExtendedAdvertisingEvents, duration, callback, readGattService(arguments))
+                maxExtendedAdvertisingEvents, duration, callback, gattService) { error ->
+                if (error == null) {
+                    startResult.serviceAdded()
+                } else {
+                    startResult.error("addService", error, null)
+                    flutterBlePeripheralManager?.stopAdvertisementSet(callback)
+                    if (advertisingSetCallback === callback) {
+                        advertisingSetCallback = null
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }
+            }
             advertisingSetCallback = callback
             // A set Android reports late must not keep advertising unseen.
             startResult.timeoutAfter(START_TIMEOUT_MS) {
@@ -494,7 +510,18 @@ class FlutterBlePeripheralPlugin :
             stopPreviousAdvertisement()
             val callback = PeripheralAdvertisingCallback(startResult, peripheralStateChangedHandler)
 
-            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, readGattService(arguments))
+            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, gattService) { error ->
+                if (error == null) {
+                    startResult.serviceAdded()
+                } else {
+                    startResult.error("addService", error, null)
+                    flutterBlePeripheralManager?.stopAdvertisement(callback)
+                    if (advertisingCallback === callback) {
+                        advertisingCallback = null
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }
+            }
             advertisingCallback = callback
             startResult.timeoutAfter(START_TIMEOUT_MS) {
                 flutterBlePeripheralManager?.stopAdvertisement(callback)

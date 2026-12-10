@@ -27,6 +27,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.edit
@@ -130,6 +132,9 @@ class FlutterBlePeripheralManager(
     /** The uuids of the characteristics `sendData` can deliver on. */
     private val notifyingUuids = mutableSetOf<UUID>()
 
+    /** The service the stack accepted, so a start asking for the same one keeps it. */
+    private var servedRequest: GattServiceRequest? = null
+
     // Permissions for Bluetooth API > 31
     @RequiresApi(Build.VERSION_CODES.S)
     private fun hasBluetoothAdvertisePermission(context: Context): Boolean {
@@ -171,24 +176,27 @@ class FlutterBlePeripheralManager(
      * @param peripheralResponse Optional scan response data
      * @param mAdvertiseCallback Callback for advertising events
      * @param gattService Optional GATT service to serve alongside the advertisement
+     * @param onServiceAdded Called on the main thread with null once the service is served, or with why not
      */
     fun start(
         peripheralData: AdvertiseData,
         peripheralSettings: AdvertiseSettings,
         peripheralResponse: AdvertiseData?,
         mAdvertiseCallback: PeripheralAdvertisingCallback,
-        gattService: GattServiceRequest? = null
+        gattService: GattServiceRequest? = null,
+        onServiceAdded: (error: String?) -> Unit = { }
     ) {
         val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+
+        // Added first, so a service Android refuses fails the start before anything goes on air.
+        gattService?.let { addService(it, onServiceAdded) }
+
         advertiser.startAdvertising(
                 peripheralSettings,
                 peripheralData,
                 peripheralResponse,
                 mAdvertiseCallback
         )
-
-        // Add GATT service if requested
-        gattService?.let { addService(it) }
     }
 
     /**
@@ -206,6 +214,7 @@ class FlutterBlePeripheralManager(
      * @param duration Duration in 10ms units (0 = no time limit)
      * @param mAdvertiseSetCallback Callback for advertising set events
      * @param gattService Optional GATT service to serve alongside the advertisement
+     * @param onServiceAdded Called on the main thread with null once the service is served, or with why not
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun startSet(
@@ -217,9 +226,13 @@ class FlutterBlePeripheralManager(
         maxExtendedAdvertisingEvents: Int = 0,
         duration: Int = 0,
         mAdvertiseSetCallback: PeripheralAdvertisingSetCallback,
-        gattService: GattServiceRequest? = null
+        gattService: GattServiceRequest? = null,
+        onServiceAdded: (error: String?) -> Unit = { }
     ) {
         val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+
+        gattService?.let { addService(it, onServiceAdded) }
+
         advertiser.startAdvertisingSet(
                 advertiseSettingsSet,
                 advertiseData,
@@ -230,9 +243,6 @@ class FlutterBlePeripheralManager(
                 maxExtendedAdvertisingEvents,
                 mAdvertiseSetCallback,
         )
-
-        // Add GATT service if requested
-        gattService?.let { addService(it) }
     }
 
     /**
@@ -276,83 +286,106 @@ class FlutterBlePeripheralManager(
     }
 
     /**
-     * Add the GATT service Dart asked for, with its TX and RX characteristics.
+     * Serve the GATT service Dart asked for, replacing the one served before.
      *
      * @param request The service and characteristic uuids chosen by the caller
+     * @param onResult Called on the main thread with null once the service is served, or with why not
+     * @throws IllegalStateException when the server cannot be opened or refuses the service outright
      */
-    fun addService(request: GattServiceRequest) {
-        val serviceUuid = request.serviceUuid
-        try {
-            // Create callback if not exists
-            if (gattServerCallback == null) {
-                gattServerCallback = GattServerCallback(
-                    peripheralStateChangedHandler,
-                    dataReceivedHandler,
-                    mtuChangedHandler,
-                    request.characteristics
-                )
-                gattServerCallback!!.sendResponse = { device, requestId, status, offset, value ->
-                    mBluetoothGattServer?.sendResponse(device, requestId, status, offset, value)
-                }
-                // A read gets the last value sendData pushed, so a central that
-                // subscribes late can still pick it up.
-                gattServerCallback!!.readCharacteristicValue = { uuid ->
-                    lastSentValues[uuid]
-                }
-                gattServerCallback!!.onNotificationSent = { device -> onNotificationSent(device) }
-                gattServerCallback!!.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
-                    subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
-                }
-            }
+    fun addService(request: GattServiceRequest, onResult: (error: String?) -> Unit) {
+        if (request == servedRequest) {
+            onResult(null)
+            return
+        }
 
-            // Open GATT server if not already open
-            if (mBluetoothGattServer == null) {
-                mBluetoothGattServer = mBluetoothManager?.openGattServer(context, gattServerCallback)
+        val serviceUuid = request.serviceUuid
+        val existing = gattServerCallback
+        val callback = existing ?: GattServerCallback(
+            peripheralStateChangedHandler,
+            dataReceivedHandler,
+            mtuChangedHandler,
+            request.characteristics
+        ).also { created ->
+            created.sendResponse = { device, requestId, status, offset, value ->
+                mBluetoothGattServer?.sendResponse(device, requestId, status, offset, value)
+            }
+            // A read gets the last value sendData pushed, so a central that
+            // subscribes late can still pick it up.
+            created.readCharacteristicValue = { uuid ->
+                lastSentValues[uuid]
+            }
+            created.onNotificationSent = { device -> onNotificationSent(device) }
+            created.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
+                subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
+            }
+            gattServerCallback = created
+        }
+
+        val server = mBluetoothGattServer
+            ?: mBluetoothManager?.openGattServer(context, callback)?.also {
+                mBluetoothGattServer = it
                 Log.i(TAG, "GATT server opened")
             }
+            ?: throw IllegalStateException("Could not open the GATT server")
 
-            servedCharacteristics.clear()
-            notifyingUuids.clear()
+        if (existing != null) {
+            // Adding next to the old service would serve the uuid twice, and the
+            // callback would still accept writes and subscriptions for the old layout only.
+            server.clearServices()
+            servedRequest = null
+            callback.serve(request.characteristics)
+            notifyQueues.clear()
+            lastSentValues.clear()
+        }
 
-            val service = BluetoothGattService(
-                serviceUuid,
-                BluetoothGattService.SERVICE_TYPE_PRIMARY
+        servedCharacteristics.clear()
+        notifyingUuids.clear()
+
+        val service = BluetoothGattService(
+            serviceUuid,
+            BluetoothGattService.SERVICE_TYPE_PRIMARY
+        )
+
+        for (wanted in request.characteristics) {
+            val characteristic = BluetoothGattCharacteristic(
+                wanted.uuid,
+                wanted.androidProperties,
+                wanted.androidPermissions
             )
 
-            for (wanted in request.characteristics) {
-                val characteristic = BluetoothGattCharacteristic(
-                    wanted.uuid,
-                    wanted.androidProperties,
-                    wanted.androidPermissions
-                )
-
-                // A central subscribes by writing the CCCD, so a characteristic
-                // that notifies needs one to subscribe through.
-                if (wanted.canNotify) {
-                    characteristic.addDescriptor(
-                        BluetoothGattDescriptor(
-                            CCCD_UUID,
-                            BluetoothGattDescriptor.PERMISSION_READ or
-                                BluetoothGattDescriptor.PERMISSION_WRITE
-                        )
+            // A central subscribes by writing the CCCD, so a characteristic
+            // that notifies needs one to subscribe through.
+            if (wanted.canNotify) {
+                characteristic.addDescriptor(
+                    BluetoothGattDescriptor(
+                        CCCD_UUID,
+                        BluetoothGattDescriptor.PERMISSION_READ or
+                            BluetoothGattDescriptor.PERMISSION_WRITE
                     )
-                    notifyingUuids.add(wanted.uuid)
-                }
-
-                service.addCharacteristic(characteristic)
-                servedCharacteristics[wanted.uuid] = characteristic
+                )
+                notifyingUuids.add(wanted.uuid)
             }
 
-            // Add service to GATT server
-            val added = mBluetoothGattServer?.addService(service)
-            if (added == true) {
-                Log.i(TAG, "GATT service added: $serviceUuid with ${request.characteristics.size} characteristic(s)")
-            } else {
-                Log.e(TAG, "Failed to add GATT service")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error adding GATT service: ${e.message}")
+            service.addCharacteristic(characteristic)
+            servedCharacteristics[wanted.uuid] = characteristic
         }
+
+        // The stack answers on a binder thread; the answer is handed on from the main one.
+        callback.onServiceAdded = { success ->
+            Handler(Looper.getMainLooper()).post {
+                if (success) {
+                    servedRequest = request
+                    onResult(null)
+                } else {
+                    onResult("Android refused to add the GATT service $serviceUuid")
+                }
+            }
+        }
+        if (!server.addService(service)) {
+            callback.onServiceAdded = { }
+            throw IllegalStateException("Android refused to add the GATT service $serviceUuid")
+        }
+        Log.i(TAG, "Adding GATT service $serviceUuid with ${request.characteristics.size} characteristic(s)")
     }
 
     /**
@@ -440,10 +473,14 @@ class FlutterBlePeripheralManager(
      */
     fun closeGattServer() {
         try {
+            // Closing drops every central without a callback, so their
+            // subscriptions are reported as ended here.
+            gattServerCallback?.clearSubscriptions()
             mBluetoothGattServer?.clearServices()
             mBluetoothGattServer?.close()
             mBluetoothGattServer = null
             gattServerCallback = null
+            servedRequest = null
             servedCharacteristics.clear()
             notifyingUuids.clear()
             notifyQueues.clear()

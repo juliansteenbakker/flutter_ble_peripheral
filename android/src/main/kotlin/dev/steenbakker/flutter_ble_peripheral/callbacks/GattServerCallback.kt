@@ -40,11 +40,11 @@ class GattServerCallback(
 ) : BluetoothGattServerCallback() {
 
     /** The uuids a central may write to. */
-    private val writableUuids: Set<UUID> =
+    private var writableUuids: Set<UUID> =
         characteristics.filter { it.canWrite }.map { it.uuid }.toSet()
 
     /** The uuids a central may subscribe to. */
-    private val notifyingUuids: Set<UUID> =
+    private var notifyingUuids: Set<UUID> =
         characteristics.filter { it.canNotify }.map { it.uuid }.toSet()
 
     private companion object {
@@ -86,6 +86,28 @@ class GattServerCallback(
      */
     var onSubscriptionChanged: (uuid: UUID, subscribed: Boolean, anySubscribed: Boolean) -> Unit =
             { _, _, _ -> }
+
+    /** Called with whether the stack accepted the service that was last added. */
+    var onServiceAdded: (success: Boolean) -> Unit = { }
+
+    /**
+     * Switch to the characteristics of a replacement service. Every subscription
+     * ends with the old service, since a central has to discover the new one and
+     * subscribe again.
+     */
+    fun serve(characteristics: List<GattCharacteristicRequest>) {
+        clearSubscriptions()
+        preparedWrites.clear()
+        writableUuids = characteristics.filter { it.canWrite }.map { it.uuid }.toSet()
+        notifyingUuids = characteristics.filter { it.canNotify }.map { it.uuid }.toSet()
+    }
+
+    /** Drop every subscription, reporting each characteristic that had one. */
+    fun clearSubscriptions() {
+        val uuids = subscribedDevices.filterValues { it.isNotEmpty() }.keys.toList()
+        subscribedDevices.clear()
+        uuids.forEach { onSubscriptionChanged(it, false, false) }
+    }
 
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
         super.onConnectionStateChange(device, status, newState)
@@ -147,6 +169,7 @@ class GattServerCallback(
         } else {
             Log.e(tag, "Failed to add service ${service?.uuid}, status $status")
         }
+        onServiceAdded(status == BluetoothGatt.GATT_SUCCESS)
     }
 
     override fun onCharacteristicReadRequest(
