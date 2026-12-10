@@ -361,10 +361,14 @@ class FlutterBlePeripheralManager: NSObject {
         }
     }
 
-    /// The value a central gets when it reads [uuid], or nil when nothing has
-    /// been sent on that characteristic.
+    /// The value a central gets when it reads [uuid], or nil when that
+    /// characteristic is not readable. One that nothing has been sent on yet
+    /// reads as empty.
     func readValue(for uuid: CBUUID) -> Data? {
-        lastSentValues[uuid]
+        guard servedCharacteristics[uuid]?.permissions.contains(.readable) == true else {
+            return nil
+        }
+        return lastSentValues[uuid] ?? Data()
     }
 
     // MARK: - Lifecycle Management
