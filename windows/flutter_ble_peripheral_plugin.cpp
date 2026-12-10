@@ -420,18 +420,15 @@ namespace flutter_ble_peripheral {
     // Android and Apple report it, but neither reaches the air.
     bool FlutterBlePeripheralPlugin::BuildAdvertisement(
         const EncodableMap& arguments, bool serving_gatt) {
-        auto advertisement = bluetoothLEPublisher.Advertisement();
-
-        // Rebuild from scratch, so repeated calls do not stack up.
-        advertisement.ManufacturerData().Clear();
-        advertisement.DataSections().Clear();
+        // Everything is read and checked before the publisher is touched, so a
+        // start that fails validation leaves the advertisement of the one before
+        // it as it was.
 
         // How long to advertise for, from WindowsAdvertiseSettings. Zero leaves
         // the advertisement up, matching what Android does with its own timeout.
         // Unlike Android this applies on the extended path too, since a Windows
         // publisher has no per-set duration to end it instead.
         auto timeout = ReadInt(arguments, "windowstimeout").value_or(0);
-        advertise_timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(timeout, 0));
 
         // `manufacturerDataBytes` is the same payload as `manufacturerData`, sent as
         // a byte buffer rather than a list of ints.
@@ -439,18 +436,12 @@ namespace flutter_ble_peripheral {
         if (!manufacturerBytes) {
             manufacturerBytes = ReadBytes(arguments, "manufacturerData");
         }
+        std::optional<std::int64_t> manufacturerId;
         if (manufacturerBytes) {
-            auto manufacturerId = ReadInt(arguments, "manufacturerId");
+            manufacturerId = ReadInt(arguments, "manufacturerId");
             if (!manufacturerId) {
                 throw InvalidArgument("manufacturerData needs a manufacturerId");
             }
-
-            auto manufacturerData = Advertisement::BluetoothLEManufacturerData();
-            manufacturerData.CompanyId(static_cast<uint16_t>(*manufacturerId));
-            auto dataWriter = DataWriter();
-            dataWriter.WriteBytes(*manufacturerBytes);
-            manufacturerData.Data(dataWriter.DetachBuffer());
-            advertisement.ManufacturerData().Append(manufacturerData);
         }
 
         // When the plural `serviceUuids` is set the singular `serviceUuid` is not
@@ -477,31 +468,47 @@ namespace flutter_ble_peripheral {
             ParseServiceUuid(uuid);
         }
 
+        uint8_t dataType = 0;
+        std::optional<std::vector<uint8_t>> section;
         if (auto serviceData = ReadBytes(arguments, "serviceData")) {
             auto serviceDataUuid = ReadString(arguments, "serviceDataUuid");
             if (!serviceDataUuid) {
                 throw InvalidArgument("serviceData needs a serviceDataUuid");
             }
 
-            uint8_t dataType = 0;
-            auto section = ServiceDataPrefix(ParseServiceUuid(*serviceDataUuid), dataType);
-            section.insert(section.end(), serviceData->begin(), serviceData->end());
-
-            auto dataWriter = DataWriter();
-            dataWriter.WriteBytes(section);
-            advertisement.DataSections().Append(
-                BluetoothLEAdvertisementDataSection(dataType, dataWriter.DetachBuffer()));
+            section = ServiceDataPrefix(ParseServiceUuid(*serviceDataUuid), dataType);
+            section->insert(section->end(), serviceData->begin(), serviceData->end());
         }
 
         // The publisher fails to start on an empty payload, with an error that says
         // nothing about why. A GATT service advertises itself, so with one there is
         // still something on air and the publisher is simply left alone.
-        bool has_payload = advertisement.ManufacturerData().Size() > 0 ||
-            advertisement.DataSections().Size() > 0;
+        bool has_payload = manufacturerBytes.has_value() || section.has_value();
         if (!has_payload && !serving_gatt) {
             throw InvalidArgument(
                 "Windows can only advertise manufacturerData and serviceData, "
                 "one of which has to be set");
+        }
+
+        // Rebuild from scratch, so repeated calls do not stack up.
+        auto advertisement = bluetoothLEPublisher.Advertisement();
+        advertisement.ManufacturerData().Clear();
+        advertisement.DataSections().Clear();
+        advertise_timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(timeout, 0));
+
+        if (manufacturerBytes) {
+            auto manufacturerData = Advertisement::BluetoothLEManufacturerData();
+            manufacturerData.CompanyId(static_cast<uint16_t>(*manufacturerId));
+            auto dataWriter = DataWriter();
+            dataWriter.WriteBytes(*manufacturerBytes);
+            manufacturerData.Data(dataWriter.DetachBuffer());
+            advertisement.ManufacturerData().Append(manufacturerData);
+        }
+        if (section) {
+            auto dataWriter = DataWriter();
+            dataWriter.WriteBytes(*section);
+            advertisement.DataSections().Append(
+                BluetoothLEAdvertisementDataSection(dataType, dataWriter.DetachBuffer()));
         }
 
         ApplyWindowsSettings(arguments);
@@ -934,7 +941,9 @@ namespace flutter_ble_peripheral {
                 // parsed here rather than where the service is built, since that
                 // runs as a coroutine, where a throw would take the process down
                 // instead of reaching Dart.
-                gatt_request_.reset();
+                // Only stored once everything has been checked, so a start that
+                // fails validation leaves the service of the one before it alone.
+                std::optional<GattRequest> request;
                 if (auto service_uuid = ReadString(*arguments, "gattServiceUuid")) {
                     auto entry = arguments->find(EncodableValue("gattCharacteristics"));
                     const flutter::EncodableList* list = entry == arguments->end()
@@ -973,14 +982,15 @@ namespace flutter_ble_peripheral {
                         });
                     }
 
-                    gatt_request_ = GattRequest{
+                    request = GattRequest{
                         ParseServiceUuid(*service_uuid).guid,
                         std::move(characteristics),
                     };
                 }
 
                 advertisement_has_payload_ =
-                    BuildAdvertisement(*arguments, gatt_request_.has_value());
+                    BuildAdvertisement(*arguments, request.has_value());
+                gatt_request_ = std::move(request);
 
                 // Nothing can be served while the radio is down; the service comes
                 // up with the held advertisement once it is back.
@@ -996,7 +1006,6 @@ namespace flutter_ble_peripheral {
                 result->Success(static_cast<int>(StartAdvertising()));
             }
             catch (const InvalidArgument& error) {
-                gatt_request_.reset();
                 result->Error("invalid_arguments", error.what());
             }
             catch (...) {
