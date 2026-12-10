@@ -431,15 +431,25 @@ class FlutterBlePeripheralPlugin :
             (arguments["setsecondaryPhy"] as Int?)?.let { advertiseSettingsSet.setSecondaryPhy(it) }
             (arguments["settxPowerLevel"] as Int?)?.let { advertiseSettingsSet.setTxPowerLevel(it) }
             // The Dart parameters default to non-connectable, which would leave the
-            // GATT service unreachable. An extended advertisement asked to be
-            // scannable is left alone, since Android rejects one that is both.
-            val isLegacy = arguments["setlegacyMode"] == true
-            if (gattService != null && arguments["setconnectable"] != true &&
-                    (isLegacy || arguments["setscannable"] != true)) {
+            // GATT service unreachable.
+            if (gattService != null && arguments["setconnectable"] != true) {
                 Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
                 advertiseSettingsSet.setConnectable(true)
-                // A connectable legacy advertisement has to be scannable as well.
-                if (isLegacy) advertiseSettingsSet.setScannable(true)
+            }
+            if (gattService != null) {
+                if (arguments["setlegacyMode"] == true) {
+                    // A connectable legacy advertisement has to be scannable as well.
+                    advertiseSettingsSet.setScannable(true)
+                } else if (arguments["setscannable"] == true) {
+                    // Android rejects an extended advertisement that is both connectable and
+                    // scannable, and without scanning the scan response would never be seen.
+                    if (advertiseResponseData != null) {
+                        throw IllegalArgumentException(
+                            "An extended advertisement with a GATT service cannot be scannable, so it cannot carry a scan response; put that data in the advertisement itself")
+                    }
+                    Log.i(tag, "Advertising not scannable, since an extended advertisement cannot be both connectable and scannable")
+                    advertiseSettingsSet.setScannable(false)
+                }
             }
 
             var periodicAdvertiseData: AdvertiseData.Builder? = null
