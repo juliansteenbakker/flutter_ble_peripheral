@@ -65,6 +65,13 @@ class GattServerCallback(
     private val subscribedDevices = mutableMapOf<UUID, MutableSet<BluetoothDevice>>()
 
     /**
+     * The subscriptions, by device address and characteristic, that asked for
+     * indications rather than notifications. A central that enabled only
+     * indications drops a notification.
+     */
+    private val indicatedDevices = mutableSetOf<Pair<String, UUID>>()
+
+    /**
      * Long writes arrive as a series of prepared chunks that only take effect on
      * execute, keyed here by device address and characteristic uuid.
      */
@@ -124,6 +131,7 @@ class GattServerCallback(
                 }
                 preparedWrites.keys.filter { it.first == device.address }
                         .forEach { preparedWrites.remove(it) }
+                indicatedDevices.removeAll { it.first == device.address }
                 if (connectedDevices.isEmpty()) {
                     peripheralStateChangedHandler.publish(PeripheralState.advertising)
                 }
@@ -235,7 +243,11 @@ class GattServerCallback(
         val isCccd = descriptor?.uuid == CCCD_UUID
         val subscribers = descriptor?.characteristic?.uuid?.let { subscribedDevices[it] }
         val value = if (isCccd && device != null && subscribers?.contains(device) == true) {
-            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            if (wantsIndication(device, descriptor.characteristic.uuid)) {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            }
         } else if (isCccd) {
             BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
         } else {
@@ -266,7 +278,13 @@ class GattServerCallback(
             // Bit 0 is notify, bit 1 is indicate. Either means this central
             // wants what sendData sends on this characteristic.
             val wants = value[0].toInt() and 0x03 != 0
-            val subscribers = subscribedDevices.getOrPut(characteristicUuid!!) { mutableSetOf() }
+            val key = device.address to characteristicUuid!!
+            if (wants && value[0].toInt() and 0x01 == 0) {
+                indicatedDevices.add(key)
+            } else {
+                indicatedDevices.remove(key)
+            }
+            val subscribers = subscribedDevices.getOrPut(characteristicUuid) { mutableSetOf() }
             val changed = if (wants) subscribers.add(device) else subscribers.remove(device)
             Log.i(tag, "${device.address} ${if (wants) "subscribed to" else "unsubscribed from"} $characteristicUuid")
             if (changed) {
@@ -341,6 +359,10 @@ class GattServerCallback(
     /** The centrals subscribed to any characteristic of this service. */
     fun getSubscribedDevices(): Set<BluetoothDevice> =
             subscribedDevices.values.flatten().toSet()
+
+    /** Whether [device] enabled indications rather than notifications on [uuid]. */
+    fun wantsIndication(device: BluetoothDevice, uuid: UUID): Boolean =
+            indicatedDevices.contains(device.address to uuid)
 
     fun hasSubscribedDevices(): Boolean =
             subscribedDevices.values.any { it.isNotEmpty() }
