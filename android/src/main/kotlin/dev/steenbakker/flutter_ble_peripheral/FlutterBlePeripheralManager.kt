@@ -38,6 +38,7 @@ import dev.steenbakker.flutter_ble_peripheral.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.SubscriptionChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.PeripheralStateChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
+import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import dev.steenbakker.flutter_ble_peripheral.models.GattServiceRequest
 import dev.steenbakker.flutter_ble_peripheral.models.SendResult
 import io.flutter.Log
@@ -102,6 +103,12 @@ class FlutterBlePeripheralManager(
 
     /** Callback handler for GATT server events. */
     private var gattServerCallback: GattServerCallback? = null
+
+    /**
+     * The state to report once the last central disconnects: advertising only
+     * while the advertisement is still on air. Set by the plugin, which owns it.
+     */
+    var stateWithoutCentrals: () -> PeripheralState = { PeripheralState.advertising }
 
     /**
      * Payloads waiting to go out per central, each with the characteristic it
@@ -303,6 +310,12 @@ class FlutterBlePeripheralManager(
                 gattServerCallback!!.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
                     subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
                 }
+                // What was queued for a characteristic a central left is not
+                // for it any more, even if it subscribes again later.
+                gattServerCallback!!.onUnsubscribed = { device, uuid ->
+                    notifyQueues[device.address]?.removeAll { it.first == uuid }
+                }
+                gattServerCallback!!.stateWithoutCentrals = { stateWithoutCentrals() }
             }
 
             // Open GATT server if not already open

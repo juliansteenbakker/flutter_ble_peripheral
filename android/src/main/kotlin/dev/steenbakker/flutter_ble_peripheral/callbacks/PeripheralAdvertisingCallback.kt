@@ -8,8 +8,14 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 
 class PeripheralAdvertisingCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertiseCallback() {
+    /** Whether Android reported this advertisement started. */
+    @Volatile
+    var onAir = false
+        private set
+
     override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
         super.onStartSuccess(settingsInEffect)
+        onAir = true
         Log.i("FlutterBlePeripheral", "onStartSuccess() mode: ${settingsInEffect.mode}, txPOWER ${settingsInEffect.txPowerLevel}")
         result.success(PeripheralBluetoothState.Ready.ordinal)
         peripheralStateChangedHandler.publish(PeripheralState.advertising)

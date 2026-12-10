@@ -87,6 +87,12 @@ class GattServerCallback(
     var onSubscriptionChanged: (uuid: UUID, subscribed: Boolean, anySubscribed: Boolean) -> Unit =
             { _, _, _ -> }
 
+    /** Called when [device] stops being subscribed to [uuid], so its queued payloads can go. */
+    var onUnsubscribed: (device: BluetoothDevice, uuid: UUID) -> Unit = { _, _ -> }
+
+    /** The state to report once the last central is gone. */
+    var stateWithoutCentrals: () -> PeripheralState = { PeripheralState.advertising }
+
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
         super.onConnectionStateChange(device, status, newState)
 
@@ -99,7 +105,9 @@ class GattServerCallback(
 
         if (status != BluetoothGatt.GATT_SUCCESS) {
             Log.w(tag, "onConnectionStateChange with non-success status: $status for device ${device.address}")
-            return
+            // A link that drops with an error, such as a supervision timeout,
+            // is still gone; only a failed connect leaves nothing to clean up.
+            if (newState != BluetoothProfile.STATE_DISCONNECTED) return
         }
 
         when (newState) {
@@ -115,6 +123,7 @@ class GattServerCallback(
                 // and its half-finished long writes are gone with it.
                 for ((uuid, subscribers) in subscribedDevices) {
                     if (subscribers.remove(device)) {
+                        onUnsubscribed(device, uuid)
                         onSubscriptionChanged(
                                 uuid,
                                 subscribers.isNotEmpty(),
@@ -125,7 +134,7 @@ class GattServerCallback(
                 preparedWrites.keys.filter { it.first == device.address }
                         .forEach { preparedWrites.remove(it) }
                 if (connectedDevices.isEmpty()) {
-                    peripheralStateChangedHandler.publish(PeripheralState.advertising)
+                    peripheralStateChangedHandler.publish(stateWithoutCentrals())
                 }
             }
             BluetoothProfile.STATE_CONNECTING -> Log.i(tag, "Device connecting: ${device.address}")
@@ -269,6 +278,7 @@ class GattServerCallback(
             val subscribers = subscribedDevices.getOrPut(characteristicUuid!!) { mutableSetOf() }
             val changed = if (wants) subscribers.add(device) else subscribers.remove(device)
             Log.i(tag, "${device.address} ${if (wants) "subscribed to" else "unsubscribed from"} $characteristicUuid")
+            if (changed && !wants) onUnsubscribed(device, characteristicUuid)
             if (changed) {
                 onSubscriptionChanged(
                         characteristicUuid,

@@ -23,6 +23,10 @@ class MtuChangedHandler(
     /** The event sink used to send MTU change updates to Flutter. */
     private var eventSink: EventChannel.EventSink? = null
 
+    /** The last MTU published, given to a listener that attaches after it. */
+    @Volatile
+    private var mtu: Int? = null
+
     /** Event channel used to communicate with Flutter. */
     private val eventChannel = EventChannel(
         flutterPluginBinding.binaryMessenger,
@@ -43,6 +47,7 @@ class MtuChangedHandler(
      * @param mtu The updated Maximum Transmission Unit value.
      */
     fun publish(mtu: Int) {
+        this.mtu = mtu
         Handler(Looper.getMainLooper()).post {
             eventSink?.success(mtu)
         }
@@ -58,6 +63,8 @@ class MtuChangedHandler(
      */
     override fun onListen(event: Any?, eventSink: EventChannel.EventSink?) {
         this.eventSink = eventSink
+        // The MTU is negotiated once per connection, often before Dart listens.
+        mtu?.let { eventSink?.success(it) }
     }
 
     /**
