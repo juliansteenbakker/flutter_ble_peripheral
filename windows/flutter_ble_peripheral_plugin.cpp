@@ -1483,27 +1483,34 @@ namespace flutter_ble_peripheral {
     }
 
     // Whether location access is allowed, read from the consent store Settings
-    // writes it to. The per-user value wins; the machine value is the fallback for
-    // a user who has never been asked.
+    // writes it to. Three switches have to agree: "Location for this device"
+    // (the machine value), "Let apps access your location" (the user value) and
+    // "Let desktop apps access your location" (the user's NonPackaged value),
+    // which is the one that governs an unpackaged app such as a Flutter one.
+    // Any of them set to Deny blocks location.
     bool FlutterBlePeripheralPlugin::HasLocationConsent() const {
         constexpr auto path =
             L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+        constexpr auto non_packaged_path =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location\\NonPackaged";
 
-        for (auto root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
-            HKEY key;
-            if (RegOpenKeyExW(root, path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-                continue;
-            }
+        bool allowed = false;
+        const std::pair<HKEY, const wchar_t*> switches[] = {
+            { HKEY_LOCAL_MACHINE, path },
+            { HKEY_CURRENT_USER, path },
+            { HKEY_CURRENT_USER, non_packaged_path },
+        };
+        for (const auto& [root, subkey] : switches) {
             wchar_t value[16] = {};
             DWORD size = sizeof(value);
-            DWORD type = 0;
-            auto read = RegQueryValueExW(key, L"Value", nullptr, &type, (LPBYTE)value, &size);
-            RegCloseKey(key);
-            if (read == ERROR_SUCCESS && type == REG_SZ) {
-                return _wcsicmp(value, L"Allow") == 0;
+            if (RegGetValueW(root, subkey, L"Value", RRF_RT_REG_SZ, nullptr, value, &size) !=
+                ERROR_SUCCESS) {
+                continue;
             }
+            if (_wcsicmp(value, L"Deny") == 0) return false;
+            if (_wcsicmp(value, L"Allow") == 0) allowed = true;
         }
-        return false;
+        return allowed;
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::RequestLocationPermissionAsync(
