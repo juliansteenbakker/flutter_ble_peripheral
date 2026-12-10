@@ -303,6 +303,10 @@ class FlutterBlePeripheral {
   /// named; and `NOT_INITIALIZED` when no GATT server is running. See
   /// [isSubscribed] and [onSubscriptionChanged] for how to know beforehand.
   ///
+  /// On Android it also throws `SEND_FAILED` when [data] is longer than the
+  /// smallest MTU of the subscribed centrals minus three bytes, which is 20
+  /// bytes until a central negotiates a larger MTU; see [onMtuChanged].
+  ///
   /// A central that reads the characteristic gets the payload sent last on it.
   Future<void> sendData(Uint8List data, {String? characteristicUuid}) async {
     await _methodChannel.invokeMethod('sendData', <String, dynamic>{

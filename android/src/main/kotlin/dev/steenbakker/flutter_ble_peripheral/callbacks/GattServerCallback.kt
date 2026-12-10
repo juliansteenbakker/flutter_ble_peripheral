@@ -22,6 +22,7 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Bridges the GATT server between Android and Flutter.
@@ -50,6 +51,9 @@ class GattServerCallback(
     private companion object {
         /** Client Characteristic Configuration Descriptor. */
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        /** The ATT MTU a link starts with until the central negotiates another. */
+        const val DEFAULT_MTU = 23
     }
 
     private val tag = "GattServerCallback"
@@ -69,6 +73,9 @@ class GattServerCallback(
      * execute, keyed here by device address and characteristic uuid.
      */
     private val preparedWrites = mutableMapOf<Pair<String, UUID>, ByteArrayOutputStream>()
+
+    /** The MTU each central negotiated, keyed by device address. */
+    private val mtus = ConcurrentHashMap<String, Int>()
 
     /** Sends a response to a central. Set by the manager that owns the server. */
     var sendResponse: (device: BluetoothDevice?, requestId: Int, status: Int, offset: Int, value: ByteArray?) -> Unit =
@@ -124,6 +131,7 @@ class GattServerCallback(
                 }
                 preparedWrites.keys.filter { it.first == device.address }
                         .forEach { preparedWrites.remove(it) }
+                mtus.remove(device.address)
                 if (connectedDevices.isEmpty()) {
                     peripheralStateChangedHandler.publish(PeripheralState.advertising)
                 }
@@ -286,6 +294,7 @@ class GattServerCallback(
     override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
         super.onMtuChanged(device, mtu)
         Log.i(tag, "MTU changed to $mtu for device ${device?.address}")
+        device?.let { mtus[it.address] = mtu }
 
         Handler(Looper.getMainLooper()).post {
             mtuChangedHandler?.publish(mtu)
@@ -341,6 +350,9 @@ class GattServerCallback(
     /** The centrals subscribed to any characteristic of this service. */
     fun getSubscribedDevices(): Set<BluetoothDevice> =
             subscribedDevices.values.flatten().toSet()
+
+    /** The ATT MTU of the link to [device]. */
+    fun getMtu(device: BluetoothDevice): Int = mtus[device.address] ?: DEFAULT_MTU
 
     fun hasSubscribedDevices(): Boolean =
             subscribedDevices.values.any { it.isNotEmpty() }

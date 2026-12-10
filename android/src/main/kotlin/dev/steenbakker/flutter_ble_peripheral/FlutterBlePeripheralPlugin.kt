@@ -758,6 +758,11 @@ class FlutterBlePeripheralPlugin :
                         "The GATT service has several notifying characteristics; name one",
                         null)
 
+                SendResult.TooLarge -> result.error(
+                        "SEND_FAILED",
+                        "The data is longer than the MTU of a subscribed central allows",
+                        null)
+
                 SendResult.NotSubscribed -> result.error(
                         "SEND_FAILED",
                         "No central is subscribed to that characteristic",
