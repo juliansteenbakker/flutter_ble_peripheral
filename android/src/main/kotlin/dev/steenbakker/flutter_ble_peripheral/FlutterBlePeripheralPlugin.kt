@@ -381,6 +381,7 @@ class FlutterBlePeripheralPlugin :
         }
 
         val arguments = call.arguments as Map<*, *>
+        val gattService = readGattService(arguments)
 
         // First build main advertise data.
         val advertiseData: AdvertiseData.Builder = AdvertiseData.Builder()
@@ -429,6 +430,17 @@ class FlutterBlePeripheralPlugin :
             (arguments["setscannable"] as Boolean?)?.let { advertiseSettingsSet.setScannable(it) }
             (arguments["setsecondaryPhy"] as Int?)?.let { advertiseSettingsSet.setSecondaryPhy(it) }
             (arguments["settxPowerLevel"] as Int?)?.let { advertiseSettingsSet.setTxPowerLevel(it) }
+            // The Dart parameters default to non-connectable, which would leave the
+            // GATT service unreachable. An extended advertisement asked to be
+            // scannable is left alone, since Android rejects one that is both.
+            val isLegacy = arguments["setlegacyMode"] == true
+            if (gattService != null && arguments["setconnectable"] != true &&
+                    (isLegacy || arguments["setscannable"] != true)) {
+                Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                advertiseSettingsSet.setConnectable(true)
+                // A connectable legacy advertisement has to be scannable as well.
+                if (isLegacy) advertiseSettingsSet.setScannable(true)
+            }
 
             var periodicAdvertiseData: AdvertiseData.Builder? = null
             var periodicAdvertiseDataSettings: PeriodicAdvertisingParameters.Builder? = null
@@ -475,7 +487,7 @@ class FlutterBlePeripheralPlugin :
             val callback = PeripheralAdvertisingSetCallback(startResult, peripheralStateChangedHandler)
 
             flutterBlePeripheralManager!!.startSet(advertiseData.build(), advertiseSettingsSet.build(), advertiseResponseData?.build(), periodicAdvertiseData?.build(), periodicAdvertiseDataSettings?.build(),
-                maxExtendedAdvertisingEvents, duration, callback, readGattService(arguments))
+                maxExtendedAdvertisingEvents, duration, callback, gattService)
             advertisingSetCallback = callback
             // A set Android reports late must not keep advertising unseen.
             startResult.timeoutAfter(START_TIMEOUT_MS) {
@@ -490,11 +502,17 @@ class FlutterBlePeripheralPlugin :
             (arguments["connectable"] as Boolean?)?.let { advertiseSettings.setConnectable(it) }
             (arguments["timeout"] as Int?)?.let { advertiseSettings.setTimeout(it) }
             (arguments["txPowerLevel"] as Int?)?.let { advertiseSettings.setTxPowerLevel(it) }
+            // The Dart settings default to non-connectable, which would leave the
+            // GATT service unreachable.
+            if (gattService != null && arguments["connectable"] == false) {
+                Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                advertiseSettings.setConnectable(true)
+            }
 
             stopPreviousAdvertisement()
             val callback = PeripheralAdvertisingCallback(startResult, peripheralStateChangedHandler)
 
-            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, readGattService(arguments))
+            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, gattService)
             advertisingCallback = callback
             startResult.timeoutAfter(START_TIMEOUT_MS) {
                 flutterBlePeripheralManager?.stopAdvertisement(callback)
