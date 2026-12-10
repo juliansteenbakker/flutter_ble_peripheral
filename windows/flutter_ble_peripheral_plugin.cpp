@@ -705,13 +705,15 @@ namespace flutter_ble_peripheral {
         }
 
         try {
-            auto state = StartAdvertising();
-            if (answer) answer->Success(static_cast<int>(state));
+            AnswerStart(result, StartAdvertising());
         }
         catch (...) {
             StopGattServer();
             gatt_request_.reset();
-            if (answer) answer->Error("start_failed", "Failed to start advertising");
+            if (result && *result) {
+                (*result)->Error("start_failed", "Failed to start advertising");
+                result->reset();
+            }
         }
     }
 
@@ -993,7 +995,11 @@ namespace flutter_ble_peripheral {
                 }
 
                 StopGattServer();
-                result->Success(static_cast<int>(StartAdvertising()));
+                auto state = StartAdvertising();
+                AnswerStart(
+                    std::make_shared<std::unique_ptr<flutter::MethodResult<EncodableValue>>>(
+                        std::move(result)),
+                    state);
             }
             catch (const InvalidArgument& error) {
                 gatt_request_.reset();
@@ -1006,6 +1012,9 @@ namespace flutter_ble_peripheral {
         }
         else if (method_call.method_name().compare("stop") == 0) {
             try {
+                AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                    waiting.Error("start_cancelled", "Stopped before the advertisement started");
+                });
                 advertisement_pending_ = false;
                 advertisement_token_++;
                 gatt_request_.reset();
@@ -1241,9 +1250,13 @@ namespace flutter_ble_peripheral {
     {
         auto alive = alive_;
         auto peripheralState = PeripheralState::Unknown;
+        auto status = BluetoothLEAdvertisementPublisherStatus::Created;
+        auto error = BluetoothError::Success;
 
         try {
-            switch (args.Status()) {
+            status = args.Status();
+            error = args.Error();
+            switch (status) {
                 case BluetoothLEAdvertisementPublisherStatus::Created:
                 case BluetoothLEAdvertisementPublisherStatus::Waiting:
                 case BluetoothLEAdvertisementPublisherStatus::Stopping:
@@ -1288,10 +1301,94 @@ namespace flutter_ble_peripheral {
             peripheralState = PeripheralState::Unknown;
         }
 
-        // Switch back to UI thread before sending to Flutter
-        co_await ui_thread_;
-        if (!*alive) co_return;
-        PublishState(peripheralState);
+        try {
+            // Switch back to UI thread before sending to Flutter
+            co_await ui_thread_;
+            if (!*alive) co_return;
+            PublishState(peripheralState);
+
+            if (status == BluetoothLEAdvertisementPublisherStatus::Started) {
+                AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                    waiting.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+                });
+            }
+            else if (status == BluetoothLEAdvertisementPublisherStatus::Aborted) {
+                AnswerWaitingStart([error](flutter::MethodResult<EncodableValue>& waiting) {
+                    waiting.Error("start_failed",
+                        "Windows refused the advertisement: " + DescribeBluetoothError(error));
+                });
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::AnswerStart(
+        SharedResult result, BluetoothPeripheralState state) {
+        if (!result || !*result) return;
+        // Only the publisher says whether Windows took the advertisement; held
+        // back, or with the GATT service as the one thing on air, there is
+        // nothing more to wait for.
+        if (state != BluetoothPeripheralState::Ready || !advertisement_has_payload_) {
+            (*result)->Success(static_cast<int>(state));
+            result->reset();
+            return;
+        }
+        // A start still waiting was replaced by this one, which answers for it.
+        AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+            waiting.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+        });
+        waiting_start_ = std::move(result);
+        TimeOutWaitingStart(++waiting_start_id_);
+    }
+
+    void FlutterBlePeripheralPlugin::AnswerWaitingStart(
+        const std::function<void(flutter::MethodResult<EncodableValue>&)>& answer) {
+        auto waiting = std::move(waiting_start_);
+        waiting_start_ = nullptr;
+        if (waiting && *waiting) {
+            answer(**waiting);
+            waiting->reset();
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutWaitingStart(uint32_t id) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await winrt::resume_after(kStartTimeout);
+            co_await ui_thread;
+            if (!*alive || id != waiting_start_id_ || !waiting_start_) co_return;
+
+            AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                waiting.Error("ADVERTISE_TIMEOUT",
+                    "Windows did not report the advertisement started within 3000 ms");
+            });
+            // Not left trying on its own after start() gave up on it. The
+            // publisher reports the stop, which moves the state back to idle.
+            advertisement_token_++;
+            gatt_request_.reset();
+            StopGattServer();
+            if (bluetoothLEPublisher) bluetoothLEPublisher.Stop();
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    std::string FlutterBlePeripheralPlugin::DescribeBluetoothError(BluetoothError error) {
+        switch (error) {
+            case BluetoothError::RadioNotAvailable: return "the radio is not available";
+            case BluetoothError::ResourceInUse: return "the radio is in use by something else";
+            case BluetoothError::DeviceNotConnected: return "the device is not connected";
+            case BluetoothError::NotSupported: return "not supported by this adapter";
+            case BluetoothError::DisabledByPolicy: return "disabled by policy";
+            case BluetoothError::DisabledByUser: return "disabled by the user";
+            case BluetoothError::ConsentRequired: return "consent is required";
+            case BluetoothError::TransportNotSupported: return "the transport is not supported";
+            default: return "error " + std::to_string(static_cast<int>(error));
+        }
     }
 
     void FlutterBlePeripheralPlugin::PublishState(PeripheralState state) {
