@@ -697,9 +697,13 @@ namespace flutter_ble_peripheral {
             co_return;
         }
 
+        // A held-back start issued when the radio came on skipped publishing the
+        // radio's state, expecting this to report one, so a failure reports the
+        // radio's state instead.
         if (!served) {
             StopGattServer();
             gatt_request_.reset();
+            PublishState(CurrentState());
             if (answer) answer->Error("start_failed", "Failed to serve the GATT service");
             co_return;
         }
@@ -711,6 +715,7 @@ namespace flutter_ble_peripheral {
         catch (...) {
             StopGattServer();
             gatt_request_.reset();
+            PublishState(CurrentState());
             if (answer) answer->Error("start_failed", "Failed to start advertising");
         }
     }
@@ -1018,8 +1023,9 @@ namespace flutter_ble_peripheral {
                 }
                 StopGattServer();
                 if (!advertisement_has_payload_) {
-                    // Nothing was on the publisher to report its own stop.
-                    PublishState(PeripheralState::Idle);
+                    // Nothing was on the publisher to report its own stop. Idle
+                    // with the radio on, and whatever the radio says otherwise.
+                    PublishState(CurrentState());
                 }
                 advertisement_has_payload_ = false;
                 result->Success(static_cast<int>(BluetoothPeripheralState::Ready));
