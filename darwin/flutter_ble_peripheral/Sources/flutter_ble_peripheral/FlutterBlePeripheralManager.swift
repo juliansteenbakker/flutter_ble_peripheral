@@ -377,23 +377,51 @@ class FlutterBlePeripheralManager: NSObject {
     func stop() {
         // Drop anything queued, so a pending advertisement cannot start after stop.
         pendingAdvertisement = nil
+        pendingGattService = nil
         peripheralManager.stopAdvertising()
 
         if let service = currentService {
             peripheralManager.remove(service)
         }
 
+        clearServedState()
+
+        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+    }
+
+    /**
+     Forgets the service and its centrals once Core Bluetooth has dropped them.
+
+     When the radio leaves `.poweredOn`, Core Bluetooth stops advertising and
+     clears every service it was serving, and restores neither. Kept here, the
+     old service would make the next start skip adding it back, since it looks
+     like it is still served. A queued advertisement is kept, as it is meant for
+     when the radio comes back.
+     */
+    func resetAfterPowerLoss() {
+        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
+        clearServedState()
+
+        for uuid in wasSubscribed {
+            subscriptionChangedHandler?.publish(
+                characteristicUuid: uuid,
+                subscribed: false,
+                anySubscribed: false
+            )
+        }
+
+        print("[flutter_ble_peripheral] Bluetooth went down, cleared the served service")
+    }
+
+    private func clearServedState() {
         currentService = nil
         servedCharacteristics.removeAll()
         notifyingUuids.removeAll()
         writableUuids.removeAll()
         subscriptions.removeAll()
         connectedCentrals.removeAll()
-        pendingGattService = nil
         notifyQueues.removeAll()
         lastSentValues.removeAll()
-
-        print("[flutter_ble_peripheral] Stopped advertising and removed services")
     }
 
     /**

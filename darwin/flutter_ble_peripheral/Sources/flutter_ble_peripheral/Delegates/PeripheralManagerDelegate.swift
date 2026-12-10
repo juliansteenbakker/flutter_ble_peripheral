@@ -24,6 +24,12 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        // Unknown is left alone: it is also the state before the first update,
+        // which comes after a background restore has handed the service back.
+        if peripheral.state != .poweredOn && peripheral.state != .unknown {
+            resetAfterPowerLoss()
+        }
+
         var state: PeripheralState
         switch peripheral.state {
         case .poweredOn:
