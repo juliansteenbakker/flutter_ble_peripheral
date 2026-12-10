@@ -7,6 +7,11 @@
 
 import Foundation
 import CoreBluetooth
+#if os(iOS)
+import Flutter
+#else
+import FlutterMacOS
+#endif
 
 /**
  The `FlutterBlePeripheralManager` class manages BLE peripheral functionality
@@ -77,6 +82,19 @@ class FlutterBlePeripheralManager: NSObject {
     /// Bluetooth drops an advertisement issued in any other state, so it is kept
     /// here and issued from `peripheralManagerDidUpdateState` once the radio is up.
     private var pendingAdvertisement: [String: Any]?
+
+    // MARK: - Start Result
+
+    /// How long a start waits for Core Bluetooth to report the advertisement,
+    /// the same as on Android.
+    private static let startTimeout: TimeInterval = 3
+
+    /// The start call waiting on `peripheralManagerDidStartAdvertising`.
+    private var waitingStart: FlutterResult?
+
+    /// Tells the timeout of the waiting start apart from one left over from an
+    /// earlier start.
+    private var startToken = 0
 
     // MARK: - Connection Tracking
 
@@ -201,7 +219,8 @@ class FlutterBlePeripheralManager: NSObject {
      */
     func startWithAdvertisementData(
         advertisementData: [String: Any],
-        gattService: GattServiceRequest? = nil
+        gattService: GattServiceRequest? = nil,
+        result: @escaping FlutterResult
     ) {
         print("[flutter_ble_peripheral] Starting advertising with custom data: \(advertisementData)")
 
@@ -210,11 +229,16 @@ class FlutterBlePeripheralManager: NSObject {
             pendingAdvertisement = advertisementData
             pendingGattService = gattService
             print("[flutter_ble_peripheral] Peripheral manager not powered on yet, advertisement queued")
+            result(bluetoothState.rawValue)
             return
         }
 
         pendingAdvertisement = nil
         pendingGattService = nil
+
+        // This start replaces the one still waiting, which answers its own caller.
+        answerWaitingStart(PeripheralBluetoothState.Ready.rawValue)
+        waitForStart(result)
 
         // Core Bluetooth answers a second startAdvertising with "advertising is
         // already started" and keeps what it has, rather than replacing it, so it is
@@ -227,6 +251,36 @@ class FlutterBlePeripheralManager: NSObject {
 
         if let gattService = gattService {
             addService(gattService)
+        }
+    }
+
+    /**
+     Answers the start that is waiting on Core Bluetooth, if there is one.
+
+     Success, failure, a timeout, a newer start and a stop can each end the
+     wait, and only the first of them answers.
+     */
+    func answerWaitingStart(_ answer: Any?) {
+        guard let result = waitingStart else { return }
+        waitingStart = nil
+        startToken += 1
+        result(answer)
+    }
+
+    private func waitForStart(_ result: @escaping FlutterResult) {
+        waitingStart = result
+        startToken += 1
+        let token = startToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            guard let self = self, self.startToken == token else { return }
+            // Stopped, so an advertisement reported after this does not run unseen.
+            self.peripheralManager.stopAdvertising()
+            self.answerWaitingStart(FlutterError(
+                code: "ADVERTISE_TIMEOUT",
+                message: "Core Bluetooth did not report the advertisement started "
+                    + "within \(Int(Self.startTimeout * 1000)) ms",
+                details: nil
+            ))
         }
     }
 
