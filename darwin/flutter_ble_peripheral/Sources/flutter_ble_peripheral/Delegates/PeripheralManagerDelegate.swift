@@ -99,38 +99,56 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         print("[flutter_ble_peripheral] didReceiveWrite:", requests)
 
+        // Core Bluetooth takes one answer per callback, given with the first
+        // request, and the batch succeeds or fails as a whole. So every request
+        // is checked before anything reaches Dart.
+        guard let first = requests.first else { return }
+
+        // A long write arrives as several requests on one characteristic, each
+        // with its offset, and is published as the one value they make up.
+        var values: [CBUUID: Data] = [:]
+        var order: [CBUUID] = []
+
         for request in requests {
             print("[flutter_ble_peripheral] write request:", request)
 
             connectedCentrals.insert(request.central.identifier)
 
-            let characteristic = request.characteristic
-            guard let data = request.value else {
-                print("[flutter_ble_peripheral] request.value is nil")
-                peripheralManager.respond(to: request, withResult: .invalidAttributeValueLength)
+            let uuid = request.characteristic.uuid
+
+            // Only a characteristic Dart asked to be writable takes a write.
+            guard writableUuids.contains(uuid) else {
+                print("[flutter_ble_peripheral] Write not supported on characteristic: \(uuid)")
+                peripheralManager.respond(to: first, withResult: .writeNotPermitted)
                 return
             }
 
-            // Only a characteristic Dart asked to be writable takes a write.
-            if writableUuids.contains(characteristic.uuid) {
-                print("[flutter_ble_peripheral] Received \(data.count) bytes on \(characteristic.uuid)")
-
-                if data.count > 0 {
-                    // Publish received data to Flutter
-                    dataReceivedHandler?.publishData(
-                        characteristicUuid: characteristic.uuid,
-                        data: data
-                    )
-                }
-
-                // Respond with success
-                peripheralManager.respond(to: request, withResult: .success)
-            } else {
-                // Write not supported on other characteristics
-                print("[flutter_ble_peripheral] Write not supported on characteristic: \(characteristic.uuid)")
-                peripheralManager.respond(to: request, withResult: .writeNotPermitted)
+            guard let data = request.value else {
+                print("[flutter_ble_peripheral] request.value is nil")
+                peripheralManager.respond(to: first, withResult: .invalidAttributeValueLength)
+                return
             }
+
+            var value = values[uuid] ?? Data()
+            guard request.offset <= value.count else {
+                peripheralManager.respond(to: first, withResult: .invalidOffset)
+                return
+            }
+            if values[uuid] == nil { order.append(uuid) }
+            value.replaceSubrange(
+                request.offset..<min(value.count, request.offset + data.count),
+                with: data
+            )
+            values[uuid] = value
         }
+
+        for uuid in order {
+            guard let value = values[uuid], !value.isEmpty else { continue }
+            print("[flutter_ble_peripheral] Received \(value.count) bytes on \(uuid)")
+            dataReceivedHandler?.publishData(characteristicUuid: uuid, data: value)
+        }
+
+        peripheralManager.respond(to: first, withResult: .success)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
