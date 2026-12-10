@@ -112,6 +112,13 @@ class FlutterBlePeripheralPlugin :
     }
 
     private fun onBluetoothStateChanged(state: Int) {
+        // Android ends advertising and the GATT server when the adapter turns off
+        // and does not resume them, so both are forgotten and a new start begins cleanly.
+        if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+            advertisingCallback = null
+            advertisingSetCallback = null
+            flutterBlePeripheralManager?.closeGattServer()
+        }
         val peripheralState = when (state) {
             BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF ->
                 PeripheralState.poweredOff
