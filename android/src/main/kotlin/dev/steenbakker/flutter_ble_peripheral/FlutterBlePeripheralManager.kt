@@ -80,8 +80,8 @@ class FlutterBlePeripheralManager(
     /**
      * The adapter's LE advertiser, looked up on every use.
      *
-     * The adapter hands out null while Bluetooth is off, so an advertiser kept from a
-     * moment it was off would stay null after it came back on.
+     * The adapter hands out null while Bluetooth is off, so an advertiser kept from
+     * a moment it was off would stay null after it came back on.
      */
     val mBluetoothLeAdvertiser: BluetoothLeAdvertiser?
         get() = mBluetoothManager?.adapter?.bluetoothLeAdvertiser
@@ -89,8 +89,8 @@ class FlutterBlePeripheralManager(
     /**
      * Callers waiting on the permission dialog that is open.
      *
-     * Android shows one request at a time and cancels a second one, so every caller
-     * that arrives while it is open waits on the same answer.
+     * Android shows one request at a time and cancels a second one, so every
+     * caller that arrives while it is open waits on the same answer.
      */
     private val permissionResultCallbacks = mutableListOf<(PeripheralBluetoothState) -> Unit>()
 
@@ -241,12 +241,17 @@ class FlutterBlePeripheralManager(
      * @param advertisingCallback The callback used when starting advertising
      */
     fun stop(advertisingCallback: AdvertiseCallback) {
+        stopAdvertisement(advertisingCallback)
+        closeGattServer()
+    }
+
+    /** Stop a legacy advertisement and leave the GATT server running. */
+    fun stopAdvertisement(advertisingCallback: AdvertiseCallback) {
         try {
             mBluetoothLeAdvertiser?.stopAdvertising(advertisingCallback)
         } catch (e: IllegalStateException) {
-            // Thrown while the adapter is turning off, which ends advertising anyway.
+            // Thrown while the adapter is turning off, which ends every advertisement anyway.
         }
-        closeGattServer()
     }
 
     /**
@@ -256,12 +261,18 @@ class FlutterBlePeripheralManager(
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun stopSet(advertisingSetCallback: AdvertisingSetCallback) {
+        stopAdvertisementSet(advertisingSetCallback)
+        closeGattServer()
+    }
+
+    /** Stop an advertising set and leave the GATT server running. */
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun stopAdvertisementSet(advertisingSetCallback: AdvertisingSetCallback) {
         try {
             mBluetoothLeAdvertiser?.stopAdvertisingSet(advertisingSetCallback)
         } catch (e: IllegalStateException) {
-            // Thrown while the adapter is turning off, as above.
+            // Thrown while the adapter is turning off, which ends every advertisement anyway.
         }
-        closeGattServer()
     }
 
     /**
@@ -781,5 +792,5 @@ class FlutterBlePeripheralManager(
     }
 }
 
-/** Thrown when advertising is started while the adapter has no LE advertiser, because Bluetooth is off. */
+/** Thrown when advertising starts while the adapter has no LE advertiser, because Bluetooth is off. */
 class BluetoothOffException : IllegalStateException("Bluetooth is off")

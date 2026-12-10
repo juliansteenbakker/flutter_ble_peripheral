@@ -30,6 +30,7 @@ import dev.steenbakker.flutter_ble_peripheral.FlutterBlePeripheralManager.Compan
 import dev.steenbakker.flutter_ble_peripheral.FlutterBlePeripheralManager.Companion.REQUEST_PERMISSION_BT
 import dev.steenbakker.flutter_ble_peripheral.callbacks.PeripheralAdvertisingCallback
 import dev.steenbakker.flutter_ble_peripheral.callbacks.PeripheralAdvertisingSetCallback
+import dev.steenbakker.flutter_ble_peripheral.callbacks.StartResult
 import dev.steenbakker.flutter_ble_peripheral.handlers.DataReceivedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.SubscriptionChangedHandler
@@ -62,6 +63,16 @@ class FlutterBlePeripheralPlugin :
 
     /** Tag for logging purposes. */
     private val tag: String = "flutter_ble_peripheral"
+
+    private companion object {
+        /**
+         * How long a start waits for Android to report the advertisement started.
+         *
+         * Android normally answers within tens of milliseconds, but a wedged stack
+         * may never answer, which would leave the start awaited in Dart forever.
+         */
+        const val START_TIMEOUT_MS = 3000L
+    }
 
     /** Method channel used for communication with Flutter. */
     private lateinit var methodChannel: MethodChannel
@@ -211,13 +222,7 @@ class FlutterBlePeripheralPlugin :
         }
 
         val manager = flutterBlePeripheralManager!!
-        val onReady = {
-            try {
-                startPeripheral(call, result)
-            } catch (e: BluetoothOffException) {
-                safeResult(result) { result.success(PeripheralBluetoothState.TurnedOff.ordinal) }
-            }
-        }
+        val onReady = { startPeripheral(call, result) }
         val onError = { state: PeripheralBluetoothState ->
             safeResult(result) { result.success(state.ordinal) }
         }
@@ -341,6 +346,35 @@ class FlutterBlePeripheralPlugin :
                     arguments["${prefix}includeDeviceName"] == true
 
     private fun startPeripheral(call: MethodCall, result: MethodChannel.Result) {
+        val startResult = StartResult(result)
+        // Also reached from the permission and enable dialog callbacks, where a
+        // throw would not come back to Dart as an error but take the app down.
+        try {
+            startAdvertising(call, startResult)
+        } catch (e: BluetoothOffException) {
+            startResult.success(PeripheralBluetoothState.TurnedOff.ordinal)
+        } catch (e: Exception) {
+            startResult.error("startAdvertising", e.message, null)
+        }
+    }
+
+    /**
+     * Replace the running advertisement, if any.
+     *
+     * Only the advertisement: the GATT server and its connected centrals stay.
+     * Left running, it would hold one of the controller's few advertising slots
+     * until starts fail with ADVERTISE_FAILED_TOO_MANY_ADVERTISERS.
+     */
+    private fun stopPreviousAdvertisement() {
+        advertisingCallback?.let { flutterBlePeripheralManager?.stopAdvertisement(it) }
+        advertisingCallback = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            advertisingSetCallback?.let { flutterBlePeripheralManager?.stopAdvertisementSet(it) }
+        }
+        advertisingSetCallback = null
+    }
+
+    private fun startAdvertising(call: MethodCall, startResult: StartResult) {
 
         if (call.arguments !is Map<*, *>) {
             throw IllegalArgumentException("Arguments are not a map! " + call.arguments)
@@ -437,10 +471,17 @@ class FlutterBlePeripheralPlugin :
             (arguments["setmaxExtendedAdvertisingEvents"] as Int?)?.let { maxExtendedAdvertisingEvents = it }
             (arguments["setduration"] as Int?)?.let { duration = it }
 
-            advertisingSetCallback = PeripheralAdvertisingSetCallback(result, peripheralStateChangedHandler)
+            stopPreviousAdvertisement()
+            val callback = PeripheralAdvertisingSetCallback(startResult, peripheralStateChangedHandler)
 
             flutterBlePeripheralManager!!.startSet(advertiseData.build(), advertiseSettingsSet.build(), advertiseResponseData?.build(), periodicAdvertiseData?.build(), periodicAdvertiseDataSettings?.build(),
-                maxExtendedAdvertisingEvents, duration, advertisingSetCallback!!, readGattService(arguments))
+                maxExtendedAdvertisingEvents, duration, callback, readGattService(arguments))
+            advertisingSetCallback = callback
+            // A set Android reports late must not keep advertising unseen.
+            startResult.timeoutAfter(START_TIMEOUT_MS) {
+                flutterBlePeripheralManager?.stopAdvertisementSet(callback)
+                if (advertisingSetCallback === callback) advertisingSetCallback = null
+            }
         } else {
             // Setup the advertiseSettings
             val advertiseSettings: AdvertiseSettings.Builder = AdvertiseSettings.Builder()
@@ -450,9 +491,15 @@ class FlutterBlePeripheralPlugin :
             (arguments["timeout"] as Int?)?.let { advertiseSettings.setTimeout(it) }
             (arguments["txPowerLevel"] as Int?)?.let { advertiseSettings.setTxPowerLevel(it) }
 
-            advertisingCallback = PeripheralAdvertisingCallback(result, peripheralStateChangedHandler)
+            stopPreviousAdvertisement()
+            val callback = PeripheralAdvertisingCallback(startResult, peripheralStateChangedHandler)
 
-            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), advertisingCallback!!, readGattService(arguments))
+            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, readGattService(arguments))
+            advertisingCallback = callback
+            startResult.timeoutAfter(START_TIMEOUT_MS) {
+                flutterBlePeripheralManager?.stopAdvertisement(callback)
+                if (advertisingCallback === callback) advertisingCallback = null
+            }
         }
     }
 
@@ -460,13 +507,8 @@ class FlutterBlePeripheralPlugin :
      * Stop BLE scan if running.
      */
     private fun handleStop(result: MethodChannel.Result) {
-        if (advertisingCallback != null) {
-            flutterBlePeripheralManager?.stop(advertisingCallback!!)
-        }
-
-        if (advertisingSetCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ) {
-            flutterBlePeripheralManager?.stopSet(advertisingSetCallback!!)
-        }
+        stopPreviousAdvertisement()
+        flutterBlePeripheralManager?.closeGattServer()
 
         // stopAdvertising does not call back, so nothing else reports the stop and
         // the state would sit on advertising, the way the Apple side publishes it.
@@ -732,10 +774,9 @@ class FlutterBlePeripheralPlugin :
         if (requestCode == REQUEST_PERMISSION_BT) {
             val activity = activityBinding!!.activity
 
-            var shouldShowRationale = false
-
             // Empty when the request was interrupted, which grants nothing.
             var hasAllPermissions = permissions.isNotEmpty()
+            var shouldShowRationale = false
 
             for (i in permissions.indices) {
                 val grantResult = grantResults[i]
@@ -810,6 +851,7 @@ class FlutterBlePeripheralPlugin :
         lifecycleCallbacks = null
 
         flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
+        flutterBlePeripheralManager?.completeEnableRequest(false)
         activityBinding = null
     }
 
