@@ -31,6 +31,9 @@ import java.util.UUID
  * [getSubscribedDevices] is the subset that wrote the CCCD to ask for
  * notifications. Only the latter can be notified, so it is what `sendData`
  * checks.
+ *
+ * Android calls in on binder threads, while `sendData` and the method calls
+ * read this state on the main thread, so every callback does its work there.
  */
 class GattServerCallback(
     private val peripheralStateChangedHandler: PeripheralStateChangedHandler,
@@ -53,6 +56,7 @@ class GattServerCallback(
     }
 
     private val tag = "GattServerCallback"
+    private val main = Handler(Looper.getMainLooper())
     private val connectedDevices = mutableSetOf<BluetoothDevice>()
 
     /**
@@ -80,6 +84,9 @@ class GattServerCallback(
     /** Called when a notification has been acknowledged, so the next may be sent. */
     var onNotificationSent: (device: BluetoothDevice) -> Unit = { }
 
+    /** Called when a central disconnects, so its pending notifications can go. */
+    var onDisconnected: (device: BluetoothDevice) -> Unit = { }
+
     /**
      * Called whenever a characteristic gains its first subscribed central or
      * loses its last one, with whether anything is subscribed at all.
@@ -89,48 +96,50 @@ class GattServerCallback(
 
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
         super.onConnectionStateChange(device, status, newState)
+        main.post {
+            Log.i(tag, "onConnectionStateChange: device=${device?.address}, status=$status, newState=$newState")
 
-        Log.i(tag, "onConnectionStateChange: device=${device?.address}, status=$status, newState=$newState")
-
-        if (device == null) {
-            Log.w(tag, "onConnectionStateChange called with null device")
-            return
-        }
-
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            Log.w(tag, "onConnectionStateChange with non-success status: $status for device ${device.address}")
-            return
-        }
-
-        when (newState) {
-            BluetoothProfile.STATE_CONNECTED -> {
-                Log.i(tag, "Device connected: ${device.address}")
-                connectedDevices.add(device)
-                peripheralStateChangedHandler.publish(PeripheralState.connected)
+            if (device == null) {
+                Log.w(tag, "onConnectionStateChange called with null device")
+                return@post
             }
-            BluetoothProfile.STATE_DISCONNECTED -> {
-                Log.i(tag, "Device disconnected: ${device.address}")
-                connectedDevices.remove(device)
-                // A disconnected central cannot still be subscribed to anything,
-                // and its half-finished long writes are gone with it.
-                for ((uuid, subscribers) in subscribedDevices) {
-                    if (subscribers.remove(device)) {
-                        onSubscriptionChanged(
-                                uuid,
-                                subscribers.isNotEmpty(),
-                                hasSubscribedDevices()
-                        )
+
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(tag, "onConnectionStateChange with non-success status: $status for device ${device.address}")
+                return@post
+            }
+
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    Log.i(tag, "Device connected: ${device.address}")
+                    connectedDevices.add(device)
+                    peripheralStateChangedHandler.publish(PeripheralState.connected)
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    Log.i(tag, "Device disconnected: ${device.address}")
+                    connectedDevices.remove(device)
+                    // A disconnected central cannot still be subscribed to anything,
+                    // and its half-finished long writes are gone with it.
+                    for ((uuid, subscribers) in subscribedDevices) {
+                        if (subscribers.remove(device)) {
+                            onSubscriptionChanged(
+                                    uuid,
+                                    subscribers.isNotEmpty(),
+                                    hasSubscribedDevices()
+                            )
+                        }
+                    }
+                    preparedWrites.keys.filter { it.first == device.address }
+                            .forEach { preparedWrites.remove(it) }
+                    onDisconnected(device)
+                    if (connectedDevices.isEmpty()) {
+                        peripheralStateChangedHandler.publish(PeripheralState.advertising)
                     }
                 }
-                preparedWrites.keys.filter { it.first == device.address }
-                        .forEach { preparedWrites.remove(it) }
-                if (connectedDevices.isEmpty()) {
-                    peripheralStateChangedHandler.publish(PeripheralState.advertising)
-                }
+                BluetoothProfile.STATE_CONNECTING -> Log.i(tag, "Device connecting: ${device.address}")
+                BluetoothProfile.STATE_DISCONNECTING -> Log.i(tag, "Device disconnecting: ${device.address}")
+                else -> Log.w(tag, "Unknown connection state: $newState for device ${device.address}")
             }
-            BluetoothProfile.STATE_CONNECTING -> Log.i(tag, "Device connecting: ${device.address}")
-            BluetoothProfile.STATE_DISCONNECTING -> Log.i(tag, "Device disconnecting: ${device.address}")
-            else -> Log.w(tag, "Unknown connection state: $newState for device ${device.address}")
         }
     }
 
@@ -156,22 +165,24 @@ class GattServerCallback(
         characteristic: BluetoothGattCharacteristic?
     ) {
         super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
-        Log.i(tag, "Read request from ${device?.address} for characteristic ${characteristic?.uuid}")
+        main.post {
+            Log.i(tag, "Read request from ${device?.address} for characteristic ${characteristic?.uuid}")
 
-        val uuid = characteristic?.uuid
-        if (uuid == null) {
-            sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
-            return
-        }
+            val uuid = characteristic?.uuid
+            if (uuid == null) {
+                sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                return@post
+            }
 
-        val value = readCharacteristicValue(uuid) ?: ByteArray(0)
-        // A central reading a value longer than the MTU comes back for the rest
-        // with a growing offset, so only the tail is returned each time.
-        if (offset > value.size) {
-            sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
-            return
+            val value = readCharacteristicValue(uuid) ?: ByteArray(0)
+            // A central reading a value longer than the MTU comes back for the rest
+            // with a growing offset, so only the tail is returned each time.
+            if (offset > value.size) {
+                sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                return@post
+            }
+            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value.copyOfRange(offset, value.size))
         }
-        sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value.copyOfRange(offset, value.size))
     }
 
     override fun onCharacteristicWriteRequest(
@@ -184,40 +195,41 @@ class GattServerCallback(
         value: ByteArray?
     ) {
         super.onCharacteristicWriteRequest(device, requestId, characteristic, preparedWrite, responseNeeded, offset, value)
+        main.post {
+            Log.i(tag, "Write request from ${device?.address} for characteristic ${characteristic?.uuid}")
 
-        Log.i(tag, "Write request from ${device?.address} for characteristic ${characteristic?.uuid}")
-
-        val uuid = characteristic?.uuid
-        if (device == null || uuid == null || !writableUuids.contains(uuid)) {
-            Log.w(tag, "Write to unsupported characteristic: $uuid")
-            if (responseNeeded) {
-                sendResponse(device, requestId, BluetoothGatt.GATT_WRITE_NOT_PERMITTED, offset, null)
-            }
-            return
-        }
-
-        if (preparedWrite) {
-            // Hold the chunk until the central executes the write.
-            val buffer = preparedWrites.getOrPut(device.address to uuid) { ByteArrayOutputStream() }
-            if (offset != buffer.size()) {
-                Log.w(tag, "Prepared write out of order: offset $offset, have ${buffer.size()}")
-                preparedWrites.remove(device.address to uuid)
+            val uuid = characteristic?.uuid
+            if (device == null || uuid == null || !writableUuids.contains(uuid)) {
+                Log.w(tag, "Write to unsupported characteristic: $uuid")
                 if (responseNeeded) {
-                    sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    sendResponse(device, requestId, BluetoothGatt.GATT_WRITE_NOT_PERMITTED, offset, null)
                 }
-                return
+                return@post
             }
-            value?.let { buffer.write(it) }
-            // The prepare write response has to echo back what was queued.
+
+            if (preparedWrite) {
+                // Hold the chunk until the central executes the write.
+                val buffer = preparedWrites.getOrPut(device.address to uuid) { ByteArrayOutputStream() }
+                if (offset != buffer.size()) {
+                    Log.w(tag, "Prepared write out of order: offset $offset, have ${buffer.size()}")
+                    preparedWrites.remove(device.address to uuid)
+                    if (responseNeeded) {
+                        sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    }
+                    return@post
+                }
+                value?.let { buffer.write(it) }
+                // The prepare write response has to echo back what was queued.
+                if (responseNeeded) {
+                    sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                }
+                return@post
+            }
+
+            publishReceived(uuid, value)
             if (responseNeeded) {
                 sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
             }
-            return
-        }
-
-        publishReceived(uuid, value)
-        if (responseNeeded) {
-            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
         }
     }
 
@@ -228,22 +240,24 @@ class GattServerCallback(
         descriptor: BluetoothGattDescriptor?
     ) {
         super.onDescriptorReadRequest(device, requestId, offset, descriptor)
-        Log.i(tag, "Descriptor read request from ${device?.address} for descriptor ${descriptor?.uuid}")
+        main.post {
+            Log.i(tag, "Descriptor read request from ${device?.address} for descriptor ${descriptor?.uuid}")
 
-        // Report whether this central is subscribed, rather than the descriptor's
-        // shared value, which is the same object for every central.
-        val isCccd = descriptor?.uuid == CCCD_UUID
-        val subscribers = descriptor?.characteristic?.uuid?.let { subscribedDevices[it] }
-        val value = if (isCccd && device != null && subscribers?.contains(device) == true) {
-            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        } else if (isCccd) {
-            BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-        } else {
-            @Suppress("DEPRECATION")
-            descriptor?.value
+            // Report whether this central is subscribed, rather than the descriptor's
+            // shared value, which is the same object for every central.
+            val isCccd = descriptor?.uuid == CCCD_UUID
+            val subscribers = descriptor?.characteristic?.uuid?.let { subscribedDevices[it] }
+            val value = if (isCccd && device != null && subscribers?.contains(device) == true) {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            } else if (isCccd) {
+                BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+            } else {
+                @Suppress("DEPRECATION")
+                descriptor?.value
+            }
+
+            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
         }
-
-        sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
     }
 
     override fun onDescriptorWriteRequest(
@@ -256,30 +270,32 @@ class GattServerCallback(
         value: ByteArray?
     ) {
         super.onDescriptorWriteRequest(device, requestId, descriptor, preparedWrite, responseNeeded, offset, value)
-        Log.i(tag, "Descriptor write request from ${device?.address} for descriptor ${descriptor?.uuid}")
+        main.post {
+            Log.i(tag, "Descriptor write request from ${device?.address} for descriptor ${descriptor?.uuid}")
 
-        val isCccd = descriptor?.uuid == CCCD_UUID
-        val characteristicUuid = descriptor?.characteristic?.uuid
-        val notifies = characteristicUuid != null && notifyingUuids.contains(characteristicUuid)
+            val isCccd = descriptor?.uuid == CCCD_UUID
+            val characteristicUuid = descriptor?.characteristic?.uuid
+            val notifies = characteristicUuid != null && notifyingUuids.contains(characteristicUuid)
 
-        if (isCccd && notifies && device != null && value != null && value.isNotEmpty()) {
-            // Bit 0 is notify, bit 1 is indicate. Either means this central
-            // wants what sendData sends on this characteristic.
-            val wants = value[0].toInt() and 0x03 != 0
-            val subscribers = subscribedDevices.getOrPut(characteristicUuid!!) { mutableSetOf() }
-            val changed = if (wants) subscribers.add(device) else subscribers.remove(device)
-            Log.i(tag, "${device.address} ${if (wants) "subscribed to" else "unsubscribed from"} $characteristicUuid")
-            if (changed) {
-                onSubscriptionChanged(
-                        characteristicUuid,
-                        subscribers.isNotEmpty(),
-                        hasSubscribedDevices()
-                )
+            if (isCccd && notifies && device != null && value != null && value.isNotEmpty()) {
+                // Bit 0 is notify, bit 1 is indicate. Either means this central
+                // wants what sendData sends on this characteristic.
+                val wants = value[0].toInt() and 0x03 != 0
+                val subscribers = subscribedDevices.getOrPut(characteristicUuid!!) { mutableSetOf() }
+                val changed = if (wants) subscribers.add(device) else subscribers.remove(device)
+                Log.i(tag, "${device.address} ${if (wants) "subscribed to" else "unsubscribed from"} $characteristicUuid")
+                if (changed) {
+                    onSubscriptionChanged(
+                            characteristicUuid,
+                            subscribers.isNotEmpty(),
+                            hasSubscribedDevices()
+                    )
+                }
             }
-        }
 
-        if (responseNeeded) {
-            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            if (responseNeeded) {
+                sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            }
         }
     }
 
@@ -294,28 +310,32 @@ class GattServerCallback(
 
     override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
         super.onNotificationSent(device, status)
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            Log.w(tag, "Notification to ${device?.address} failed with status $status")
+        main.post {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(tag, "Notification to ${device?.address} failed with status $status")
+            }
+            device?.let { onNotificationSent(it) }
         }
-        device?.let { onNotificationSent(it) }
     }
 
     override fun onExecuteWrite(device: BluetoothDevice?, requestId: Int, execute: Boolean) {
         super.onExecuteWrite(device, requestId, execute)
-        Log.i(tag, "Execute write from ${device?.address}, execute: $execute")
+        main.post {
+            Log.i(tag, "Execute write from ${device?.address}, execute: $execute")
 
-        val address = device?.address
-        if (address != null) {
-            val keys = preparedWrites.keys.filter { it.first == address }
-            for (key in keys) {
-                val buffer = preparedWrites.remove(key) ?: continue
-                if (execute) {
-                    publishReceived(key.second, buffer.toByteArray())
+            val address = device?.address
+            if (address != null) {
+                val keys = preparedWrites.keys.filter { it.first == address }
+                for (key in keys) {
+                    val buffer = preparedWrites.remove(key) ?: continue
+                    if (execute) {
+                        publishReceived(key.second, buffer.toByteArray())
+                    }
                 }
             }
-        }
 
-        sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+        }
     }
 
     /** Forwards what a central wrote to a writable characteristic to Flutter. */
