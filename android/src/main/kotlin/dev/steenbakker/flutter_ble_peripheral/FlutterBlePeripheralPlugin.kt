@@ -837,7 +837,9 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        onDetachedFromActivity()
+        // The permission and enable dialogs outlive the configuration change and
+        // answer the recreated activity, so their callers keep waiting.
+        releaseActivity()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -845,13 +847,16 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivity() {
+        releaseActivity()
+        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
+        flutterBlePeripheralManager?.completeEnableRequest(false)
+    }
+
+    private fun releaseActivity() {
         lifecycleCallbacks?.let {
             activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(it)
         }
         lifecycleCallbacks = null
-
-        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
-        flutterBlePeripheralManager?.completeEnableRequest(false)
         activityBinding = null
     }
 
