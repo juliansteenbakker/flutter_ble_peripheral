@@ -1,6 +1,12 @@
 include: package:very_good_analysis/analysis_options.yaml
 
 analyzer:
+  errors:
+    # Flutter 3.50 deprecates package:flutter/material.dart in favour of
+    # package:material_ui, which needs Flutter 3.47. Move over once the
+    # example's minimum Flutter version reaches that.
+    deprecated_member_use: ignore
+    migrate_design_widgets: ignore
   exclude:
     - build/**
     - android/**
