@@ -11,7 +11,7 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 
 @RequiresApi(Build.VERSION_CODES.O)
-class PeripheralAdvertisingSetCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+class PeripheralAdvertisingSetCallback(val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
     /**
      * Callback triggered in response to {@link BluetoothLeAdvertiser#startAdvertisingSet}
      * indicating result of the operation. If status is ADVERTISE_SUCCESS, then advertisingSet

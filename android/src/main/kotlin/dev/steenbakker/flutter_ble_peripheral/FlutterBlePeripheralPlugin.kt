@@ -364,8 +364,12 @@ class FlutterBlePeripheralPlugin :
      * Only the advertisement: the GATT server and its connected centrals stay.
      * Left running, it would hold one of the controller's few advertising slots
      * until starts fail with ADVERTISE_FAILED_TOO_MANY_ADVERTISERS.
+     *
+     * A start still waiting on Android is answered as ready, since the start that
+     * replaces it answers its own caller. Stopped, Android would never report it.
      */
     private fun stopPreviousAdvertisement() {
+        waitingStart()?.success(PeripheralBluetoothState.Ready.ordinal)
         advertisingCallback?.let { flutterBlePeripheralManager?.stopAdvertisement(it) }
         advertisingCallback = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -373,6 +377,10 @@ class FlutterBlePeripheralPlugin :
         }
         advertisingSetCallback = null
     }
+
+    /** The start of the running advertisement; answering it again does nothing. */
+    private fun waitingStart(): StartResult? =
+            advertisingCallback?.result ?: advertisingSetCallback?.result
 
     private fun startAdvertising(call: MethodCall, startResult: StartResult) {
 
@@ -507,6 +515,7 @@ class FlutterBlePeripheralPlugin :
      * Stop BLE scan if running.
      */
     private fun handleStop(result: MethodChannel.Result) {
+        waitingStart()?.error("start_cancelled", "Stopped before the advertisement started", null)
         stopPreviousAdvertisement()
         flutterBlePeripheralManager?.closeGattServer()
 
