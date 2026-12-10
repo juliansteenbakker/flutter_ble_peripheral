@@ -101,6 +101,13 @@ class FlutterBlePeripheralPlugin :
     }
 
     private fun onBluetoothStateChanged(state: Int) {
+        // Android ends advertising and the GATT server when the adapter turns off
+        // and does not resume them, so both are forgotten and a new start begins cleanly.
+        if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+            advertisingCallback = null
+            advertisingSetCallback = null
+            flutterBlePeripheralManager?.closeGattServer()
+        }
         val peripheralState = when (state) {
             BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF ->
                 PeripheralState.poweredOff
@@ -204,7 +211,13 @@ class FlutterBlePeripheralPlugin :
         }
 
         val manager = flutterBlePeripheralManager!!
-        val onReady = { startPeripheral(call, result) }
+        val onReady = {
+            try {
+                startPeripheral(call, result)
+            } catch (e: BluetoothOffException) {
+                safeResult(result) { result.success(PeripheralBluetoothState.TurnedOff.ordinal) }
+            }
+        }
         val onError = { state: PeripheralBluetoothState ->
             safeResult(result) { result.success(state.ordinal) }
         }
@@ -719,8 +732,10 @@ class FlutterBlePeripheralPlugin :
         if (requestCode == REQUEST_PERMISSION_BT) {
             val activity = activityBinding!!.activity
 
-            var hasAllPermissions = true
             var shouldShowRationale = false
+
+            // Empty when the request was interrupted, which grants nothing.
+            var hasAllPermissions = permissions.isNotEmpty()
 
             for (i in permissions.indices) {
                 val grantResult = grantResults[i]
@@ -752,8 +767,7 @@ class FlutterBlePeripheralPlugin :
                 }
             }
 
-            flutterBlePeripheralManager?.permissionResultCallback?.invoke(resultState)
-            flutterBlePeripheralManager?.permissionResultCallback = null
+            flutterBlePeripheralManager?.completePermissionRequest(resultState)
 
             publishCurrentState()
         }
@@ -795,8 +809,7 @@ class FlutterBlePeripheralPlugin :
         }
         lifecycleCallbacks = null
 
-        flutterBlePeripheralManager?.permissionResultCallback?.invoke(PeripheralBluetoothState.Denied)
-        flutterBlePeripheralManager?.permissionResultCallback = null
+        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
         activityBinding = null
     }
 
@@ -809,8 +822,7 @@ class FlutterBlePeripheralPlugin :
         data: Intent?
     ): Boolean {
         if (requestCode == REQUEST_ENABLE_BT) {
-            flutterBlePeripheralManager?.bluetoothEnabledCallback?.invoke(resultCode == Activity.RESULT_OK)
-            flutterBlePeripheralManager?.bluetoothEnabledCallback = null
+            flutterBlePeripheralManager?.completeEnableRequest(resultCode == Activity.RESULT_OK)
         }
         return true
     }

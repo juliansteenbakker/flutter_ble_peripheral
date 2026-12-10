@@ -77,14 +77,25 @@ class FlutterBlePeripheralManager(
     /** Bluetooth manager for accessing the BLE adapter. */
     var mBluetoothManager: BluetoothManager? = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
 
-    /** BLE advertiser for broadcasting peripheral data. */
-    var mBluetoothLeAdvertiser: BluetoothLeAdvertiser? = mBluetoothManager?.adapter?.bluetoothLeAdvertiser
+    /**
+     * The adapter's LE advertiser, looked up on every use.
+     *
+     * The adapter hands out null while Bluetooth is off, so an advertiser kept from a
+     * moment it was off would stay null after it came back on.
+     */
+    val mBluetoothLeAdvertiser: BluetoothLeAdvertiser?
+        get() = mBluetoothManager?.adapter?.bluetoothLeAdvertiser
 
-    /** Callback invoked after permission request result */
-    var permissionResultCallback: ((PeripheralBluetoothState) -> Unit)? = null
+    /**
+     * Callers waiting on the permission dialog that is open.
+     *
+     * Android shows one request at a time and cancels a second one, so every caller
+     * that arrives while it is open waits on the same answer.
+     */
+    private val permissionResultCallbacks = mutableListOf<(PeripheralBluetoothState) -> Unit>()
 
-    /** Callback invoked after enable bluetooth request */
-    var bluetoothEnabledCallback: ((Boolean) -> Unit)? = null
+    /** Callers waiting on the enable Bluetooth dialog that is open, as above. */
+    private val bluetoothEnabledCallbacks = mutableListOf<(Boolean) -> Unit>()
 
     /** GATT server instance for handling connections from centrals. */
     private var mBluetoothGattServer: BluetoothGattServer? = null
@@ -168,7 +179,8 @@ class FlutterBlePeripheralManager(
         mAdvertiseCallback: PeripheralAdvertisingCallback,
         gattService: GattServiceRequest? = null
     ) {
-        mBluetoothLeAdvertiser!!.startAdvertising(
+        val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+        advertiser.startAdvertising(
                 peripheralSettings,
                 peripheralData,
                 peripheralResponse,
@@ -207,7 +219,8 @@ class FlutterBlePeripheralManager(
         mAdvertiseSetCallback: PeripheralAdvertisingSetCallback,
         gattService: GattServiceRequest? = null
     ) {
-        mBluetoothLeAdvertiser!!.startAdvertisingSet(
+        val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+        advertiser.startAdvertisingSet(
                 advertiseSettingsSet,
                 advertiseData,
                 peripheralResponse,
@@ -228,7 +241,11 @@ class FlutterBlePeripheralManager(
      * @param advertisingCallback The callback used when starting advertising
      */
     fun stop(advertisingCallback: AdvertiseCallback) {
-        mBluetoothLeAdvertiser!!.stopAdvertising(advertisingCallback)
+        try {
+            mBluetoothLeAdvertiser?.stopAdvertising(advertisingCallback)
+        } catch (e: IllegalStateException) {
+            // Thrown while the adapter is turning off, which ends advertising anyway.
+        }
         closeGattServer()
     }
 
@@ -239,7 +256,11 @@ class FlutterBlePeripheralManager(
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun stopSet(advertisingSetCallback: AdvertisingSetCallback) {
-        mBluetoothLeAdvertiser!!.stopAdvertisingSet(advertisingSetCallback)
+        try {
+            mBluetoothLeAdvertiser?.stopAdvertisingSet(advertisingSetCallback)
+        } catch (e: IllegalStateException) {
+            // Thrown while the adapter is turning off, as above.
+        }
         closeGattServer()
     }
 
@@ -510,7 +531,8 @@ class FlutterBlePeripheralManager(
      */
     fun enableBluetooth(activity: Activity, callback: ((Boolean) -> Unit)?) {
         if (callback != null) {
-            bluetoothEnabledCallback = callback
+            bluetoothEnabledCallbacks.add(callback)
+            if (bluetoothEnabledCallbacks.size > 1) return
             ActivityCompat.startActivityForResult(
                 activity,
                 Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
@@ -599,7 +621,8 @@ class FlutterBlePeripheralManager(
         }
 
         // Request permission
-        permissionResultCallback = callback
+        permissionResultCallbacks.add(callback)
+        if (permissionResultCallbacks.size > 1) return null
         setPermissionRequested(activity, true)
         ActivityCompat.requestPermissions(
             activity,
@@ -608,6 +631,20 @@ class FlutterBlePeripheralManager(
         )
 
         return null
+    }
+
+    /** Answer every caller waiting on the permission dialog. */
+    fun completePermissionRequest(state: PeripheralBluetoothState) {
+        val callbacks = permissionResultCallbacks.toList()
+        permissionResultCallbacks.clear()
+        callbacks.forEach { it(state) }
+    }
+
+    /** Answer every caller waiting on the enable Bluetooth dialog. */
+    fun completeEnableRequest(enabled: Boolean) {
+        val callbacks = bluetoothEnabledCallbacks.toList()
+        bluetoothEnabledCallbacks.clear()
+        callbacks.forEach { it(enabled) }
     }
 
     /**
@@ -743,3 +780,6 @@ class FlutterBlePeripheralManager(
         return prefs.getBoolean("permission_requested", false)
     }
 }
+
+/** Thrown when advertising is started while the adapter has no LE advertiser, because Bluetooth is off. */
+class BluetoothOffException : IllegalStateException("Bluetooth is off")
