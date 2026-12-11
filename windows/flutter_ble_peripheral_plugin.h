@@ -168,6 +168,11 @@ namespace flutter_ble_peripheral {
         winrt::fire_and_forget StartGattServerAndAdvertise(
             std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
 
+        // Notifies the subscribed centrals and answers sendData with how that went.
+        winrt::fire_and_forget SendDataAsync(
+            GattLocalCharacteristic characteristic, IBuffer value,
+            std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
+
         // Why a build still in flight lost its token, when it was not a stop.
         struct GattBuild {
             // A newer start took over and answers its own caller.
