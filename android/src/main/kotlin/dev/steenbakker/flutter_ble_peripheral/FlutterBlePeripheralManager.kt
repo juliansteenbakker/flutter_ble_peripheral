@@ -453,6 +453,7 @@ class FlutterBlePeripheralManager(
      */
     fun closeGattServer() {
         try {
+            gattServerCallback?.retire()
             mBluetoothGattServer?.clearServices()
             mBluetoothGattServer?.close()
             mBluetoothGattServer = null

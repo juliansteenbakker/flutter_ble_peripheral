@@ -59,6 +59,9 @@ class GattServerCallback(
     private val main = Handler(Looper.getMainLooper())
     private val connectedDevices = mutableSetOf<BluetoothDevice>()
 
+    /** Set once the server is closed, so work already posted for it is dropped. */
+    private var retired = false
+
     /**
      * The centrals subscribed to each notifying characteristic.
      *
@@ -97,6 +100,7 @@ class GattServerCallback(
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
         super.onConnectionStateChange(device, status, newState)
         main.post {
+            if (retired) return@post
             Log.i(tag, "onConnectionStateChange: device=${device?.address}, status=$status, newState=$newState")
 
             if (device == null) {
@@ -166,6 +170,7 @@ class GattServerCallback(
     ) {
         super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
         main.post {
+            if (retired) return@post
             Log.i(tag, "Read request from ${device?.address} for characteristic ${characteristic?.uuid}")
 
             val uuid = characteristic?.uuid
@@ -196,6 +201,7 @@ class GattServerCallback(
     ) {
         super.onCharacteristicWriteRequest(device, requestId, characteristic, preparedWrite, responseNeeded, offset, value)
         main.post {
+            if (retired) return@post
             Log.i(tag, "Write request from ${device?.address} for characteristic ${characteristic?.uuid}")
 
             val uuid = characteristic?.uuid
@@ -241,6 +247,7 @@ class GattServerCallback(
     ) {
         super.onDescriptorReadRequest(device, requestId, offset, descriptor)
         main.post {
+            if (retired) return@post
             Log.i(tag, "Descriptor read request from ${device?.address} for descriptor ${descriptor?.uuid}")
 
             // Report whether this central is subscribed, rather than the descriptor's
@@ -271,6 +278,7 @@ class GattServerCallback(
     ) {
         super.onDescriptorWriteRequest(device, requestId, descriptor, preparedWrite, responseNeeded, offset, value)
         main.post {
+            if (retired) return@post
             Log.i(tag, "Descriptor write request from ${device?.address} for descriptor ${descriptor?.uuid}")
 
             val isCccd = descriptor?.uuid == CCCD_UUID
@@ -303,7 +311,8 @@ class GattServerCallback(
         super.onMtuChanged(device, mtu)
         Log.i(tag, "MTU changed to $mtu for device ${device?.address}")
 
-        Handler(Looper.getMainLooper()).post {
+        main.post {
+            if (retired) return@post
             mtuChangedHandler?.publish(mtu)
         }
     }
@@ -311,6 +320,7 @@ class GattServerCallback(
     override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
         super.onNotificationSent(device, status)
         main.post {
+            if (retired) return@post
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(tag, "Notification to ${device?.address} failed with status $status")
             }
@@ -321,6 +331,7 @@ class GattServerCallback(
     override fun onExecuteWrite(device: BluetoothDevice?, requestId: Int, execute: Boolean) {
         super.onExecuteWrite(device, requestId, execute)
         main.post {
+            if (retired) return@post
             Log.i(tag, "Execute write from ${device?.address}, execute: $execute")
 
             val address = device?.address
@@ -345,6 +356,11 @@ class GattServerCallback(
         Handler(Looper.getMainLooper()).post {
             dataReceivedHandler?.publish(uuid, data)
         }
+    }
+
+    /** Drops whatever this callback still has posted. Call on the main thread. */
+    fun retire() {
+        retired = true
     }
 
     fun getConnectedDevices(): Set<BluetoothDevice> = connectedDevices.toSet()
