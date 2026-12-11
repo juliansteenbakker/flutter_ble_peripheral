@@ -957,7 +957,14 @@ namespace flutter_ble_peripheral {
         GattWriteRequestedEventArgs const& args) {
         auto lifetime = alive_;
         auto ui_thread = ui_thread_;
+        // Taken before the first suspension, in the order Windows raised the
+        // writes: each resumes on its own threadpool thread, so they can reach
+        // the UI thread in any order, and a central streaming chunks needs them
+        // handed on in the order it sent them.
+        auto sequence = write_sequence_++;
         winrt::Windows::Foundation::Deferral deferral{ nullptr };
+
+        std::optional<ReceivedWrite> received;
         // Same as a read: a throw here would end the process.
         try {
             auto uuid = characteristic.Uuid();
@@ -971,20 +978,37 @@ namespace flutter_ble_peripheral {
                 if (request.Option() == GattWriteOption::WriteWithResponse) {
                     request.Respond();
                 }
-
-                co_await ui_thread;
-                if (lifetime->load() && data_received_sink_ && !bytes.empty()) {
-                    data_received_sink_->Success(EncodableValue(EncodableMap{
-                        { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
-                        { EncodableValue("data"), EncodableValue(bytes) },
-                    }));
-                }
+                received = ReceivedWrite{ uuid, std::move(bytes) };
             }
         }
         catch (...) {
-            // The central is gone; there is nobody left to answer.
+            // Still delivered, as nothing, so the writes behind it are not held up.
+        }
+
+        try {
+            co_await ui_thread;
+            if (lifetime->load()) DeliverWrite(sequence, std::move(received));
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
         CompleteDeferral(deferral);
+    }
+
+    void FlutterBlePeripheralPlugin::DeliverWrite(
+        uint64_t sequence, std::optional<ReceivedWrite> received) {
+        pending_writes_[sequence] = std::move(received);
+        for (auto it = pending_writes_.find(next_write_); it != pending_writes_.end();
+             it = pending_writes_.find(next_write_)) {
+            if (it->second && data_received_sink_ && !it->second->data.empty()) {
+                data_received_sink_->Success(EncodableValue(EncodableMap{
+                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(it->second->uuid)) },
+                    { EncodableValue("data"), EncodableValue(it->second->data) },
+                }));
+            }
+            pending_writes_.erase(it);
+            next_write_++;
+        }
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnSubscribersChanged(
