@@ -73,6 +73,12 @@ namespace flutter_ble_peripheral {
             const flutter::MethodCall<flutter::EncodableValue>& method_call,
             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
+        // Serve start and stop once the radio has been looked up.
+        void HandleStart(
+            const EncodableValue& call_arguments,
+            std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+        void HandleStop(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
         // The advertisement payload Dart asked for, read and checked before
         // anything on the publisher changes.
         struct AdvertisementRequest {
@@ -250,6 +256,9 @@ namespace flutter_ble_peripheral {
         // peripheral role missing when it is only late, the way start() is held
         // back rather than dropped.
         void WhenRadioReady(std::function<void()> work);
+
+        // Looks the radio up again when none was found, without waiting on it.
+        void LookUpMissingRadio();
 
         // Starts the countdown that ends the advertisement just started, if the
         // settings asked for one.
