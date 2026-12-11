@@ -140,13 +140,26 @@ class FlutterBlePeripheralPlugin :
         else PeripheralState.unauthorized
     }
 
-    /** Publish the state derived from the adapter and the granted permissions. */
-    private fun publishCurrentState() {
+    /** State derived from the adapter and the granted permissions alone. */
+    private fun availabilityState(): PeripheralState {
         val isBluetoothEnabled = flutterBlePeripheralManager?.isBluetoothEnabled() ?: false
-        peripheralStateChangedHandler.publish(
-            if (isBluetoothEnabled) currentEnabledState()
-            else PeripheralState.poweredOff
-        )
+        return if (isBluetoothEnabled) currentEnabledState()
+        else PeripheralState.poweredOff
+    }
+
+    /**
+     * Publish the state derived from the adapter and the granted permissions.
+     *
+     * Idle only means Bluetooth is usable, so it does not replace advertising
+     * or connected; the advertisement and the centrals are still there.
+     */
+    private fun publishCurrentState() {
+        val state = availabilityState()
+        val current = peripheralStateChangedHandler.state
+        if (state == PeripheralState.idle &&
+            (current == PeripheralState.advertising || current == PeripheralState.connected)
+        ) return
+        peripheralStateChangedHandler.publish(state)
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -539,7 +552,8 @@ class FlutterBlePeripheralPlugin :
 
         // stopAdvertising does not call back, so nothing else reports the stop and
         // the state would sit on advertising, the way the Apple side publishes it.
-        peripheralStateChangedHandler.publish(PeripheralState.idle)
+        // Idle only when Bluetooth is still on and permitted.
+        peripheralStateChangedHandler.publish(availabilityState())
 
         safeResult(result) {
             result.success(PeripheralBluetoothState.Ready.ordinal)
