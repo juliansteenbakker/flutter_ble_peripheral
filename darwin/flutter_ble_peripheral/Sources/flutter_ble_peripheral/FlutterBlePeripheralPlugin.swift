@@ -213,12 +213,13 @@ public class FlutterBlePeripheralPlugin: NSObject, FlutterPlugin {
             print("[flutter_ble_peripheral] Starting advertising with data: \(advertisementData)")
 
             // Advertising while the radio is still coming up is dropped by Core
-            // Bluetooth, so the manager queues it until then.
+            // Bluetooth, so the manager queues it until then. Otherwise the call
+            // is answered once Core Bluetooth reports whether it went on air.
             flutterBlePeripheralManager.startWithAdvertisementData(
                 advertisementData: advertisementData,
-                gattService: try GattServiceRequest.from(map)
+                gattService: try GattServiceRequest.from(map),
+                result: result
             )
-            result(flutterBlePeripheralManager.bluetoothState.rawValue)
         } catch let error as FlutterBlePeripheralError {
             result(FlutterError(code: error.code, message: error.message, details: "startAdvertising"))
         } catch {
@@ -232,6 +233,11 @@ public class FlutterBlePeripheralPlugin: NSObject, FlutterPlugin {
      - Parameter result: The Flutter result callback used to send back operation state.
      */
     private func stopPeripheral(_ result: @escaping FlutterResult) {
+        flutterBlePeripheralManager.supersedeStarts(with: FlutterError(
+            code: "start_cancelled",
+            message: "Stopped before the advertisement started",
+            details: nil
+        ))
         flutterBlePeripheralManager.stop()
         stateChangedHandler.publishPeripheralState(state: PeripheralState.idle)
         result(PeripheralBluetoothState.Ready.rawValue)

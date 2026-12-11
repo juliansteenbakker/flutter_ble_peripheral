@@ -7,6 +7,11 @@
 
 import Foundation
 import CoreBluetooth
+#if os(iOS)
+import Flutter
+#else
+import FlutterMacOS
+#endif
 
 extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
 
@@ -24,6 +29,9 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state != .poweredOn {
+            abandonStartsWithoutRadio()
+        }
         // Unknown is left alone: it is also the state before the first update,
         // which comes after a background restore has handed the service back.
         if peripheral.state != .poweredOn && peripheral.state != .unknown {
@@ -68,7 +76,19 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: (any Error)?) {
         print("[flutter_ble_peripheral] didStartAdvertising:", error ?? "success")
 
-        guard error == nil else {
+        guard finishStartInFlight(started: error == nil) else { return }
+
+        if let error = error {
+            // Nothing went on air, so the state goes back to where it was before
+            // the start, as it does on Android.
+            if !anySubscribed {
+                stateChangedHandler.publishPeripheralState(state: .idle)
+            }
+            answerWaitingStart(FlutterError(
+                code: String((error as NSError).code),
+                message: error.localizedDescription,
+                details: "startAdvertising"
+            ))
             return
         }
 
@@ -78,6 +98,8 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
         if anySubscribed {
             stateChangedHandler.publishPeripheralState(state: .connected)
         }
+
+        answerWaitingStart(PeripheralBluetoothState.Ready.rawValue)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
