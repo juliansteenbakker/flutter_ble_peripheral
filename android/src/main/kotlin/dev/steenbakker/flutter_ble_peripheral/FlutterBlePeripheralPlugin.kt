@@ -248,11 +248,10 @@ class FlutterBlePeripheralPlugin :
         // Without an activity nothing can be asked of the user, but advertising
         // and the GATT server do not need one, so a service whose permissions are
         // already granted starts rather than being turned away.
-        val activity = activityBinding?.activity
-        if (activity == null) {
+        if (activityBinding == null) {
             manager.ensureBluetoothReady(context!!, onReady, onError)
         } else {
-            manager.ensureBluetoothReady(activity, onReady, onError)
+            manager.ensureBluetoothReady({ activityBinding?.activity }, onReady, onError)
         }
     }
 
@@ -894,7 +893,9 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        onDetachedFromActivity()
+        // The permission and enable dialogs outlive the configuration change and
+        // answer the recreated activity, so their callers keep waiting.
+        releaseActivity()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -902,13 +903,16 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivity() {
+        releaseActivity()
+        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
+        flutterBlePeripheralManager?.completeEnableRequest(false)
+    }
+
+    private fun releaseActivity() {
         lifecycleCallbacks?.let {
             activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(it)
         }
         lifecycleCallbacks = null
-
-        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
-        flutterBlePeripheralManager?.completeEnableRequest(false)
         activityBinding = null
     }
 
