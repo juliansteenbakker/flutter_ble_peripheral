@@ -95,6 +95,7 @@ class PeripheralAdvertisingSetCallback(private val result: StartResult, private 
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingEnabled() status: $advertisingSet, enable $enable, status $status")
         super.onAdvertisingEnabled(advertisingSet, enable, status)
+        if (status != ADVERTISE_SUCCESS) return
         if (enable) {
             peripheralStateChangedHandler.publish(PeripheralState.advertising)
         } else if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
