@@ -17,11 +17,34 @@ class StartResult(private val result: MethodChannel.Result) {
     private var answered = false
     private val handler = Handler(Looper.getMainLooper())
 
+    /** Set while a GATT service is still being added, which a ready answer waits for. */
+    private var awaitingService = false
+    private var readyHeld = false
+
+    /**
+     * Hold a ready answer back until [serviceAdded], so a service Android refuses
+     * can still fail the start. Call on the main thread before starting.
+     */
+    fun awaitService() {
+        awaitingService = true
+    }
+
     /** Send [state] unless the call was already answered. */
     fun success(state: Int) = handler.post {
-        if (!answered) {
+        if (awaitingService && state == PeripheralBluetoothState.Ready.ordinal) {
+            readyHeld = true
+        } else if (!answered) {
             answered = true
             result.success(state)
+        }
+    }
+
+    /** The GATT service is served; send the ready answer held back for it, if any. */
+    fun serviceAdded() = handler.post {
+        awaitingService = false
+        if (readyHeld && !answered) {
+            answered = true
+            result.success(PeripheralBluetoothState.Ready.ordinal)
         }
     }
 

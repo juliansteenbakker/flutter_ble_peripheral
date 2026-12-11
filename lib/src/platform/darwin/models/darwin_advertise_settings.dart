@@ -4,9 +4,21 @@
  * BSD-style license that can be found in the LICENSE file.
  */
 
+// The deprecated fields are still passed through until they are removed.
+// ignore_for_file: deprecated_member_use_from_same_package
+
 import 'package:json_annotation/json_annotation.dart';
 
 part 'darwin_advertise_settings.g.dart';
+
+const _overflowIgnored =
+    'CoreBluetooth ignores this key in startAdvertising, so it is never '
+    'advertised. Service UUIDs that do not fit move to the overflow area on '
+    'their own.';
+
+const _solicitedIgnored =
+    'CoreBluetooth ignores this key in startAdvertising, so it is never '
+    'advertised.';
 
 /// Darwin (iOS/macOS) specific advertising settings.
 ///
@@ -14,9 +26,9 @@ part 'darwin_advertise_settings.g.dart';
 /// These settings are passed to `peripheralManager.startAdvertising(_:)`.
 ///
 /// CoreBluetooth only lets an app advertise a local name and service UUIDs,
-/// both of which live on `AdvertiseDataCore`, plus the two UUID lists below.
-/// Manufacturer data and service data cannot be advertised by a third-party
-/// app, so they are not offered here.
+/// both of which live on `AdvertiseDataCore`. Manufacturer data and service
+/// data cannot be advertised by a third-party app, so they are not offered
+/// here.
 ///
 /// Reference:
 /// https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager
@@ -24,8 +36,8 @@ part 'darwin_advertise_settings.g.dart';
 class DarwinAdvertiseSettings {
   /// Creates the iOS/macOS advertising settings.
   const DarwinAdvertiseSettings({
-    this.overflowServiceUuids,
-    this.solicitedServiceUuids,
+    @Deprecated(_overflowIgnored) this.overflowServiceUuids,
+    @Deprecated(_solicitedIgnored) this.solicitedServiceUuids,
   });
 
   /// Creates settings from the map [toJson] produces.
@@ -40,6 +52,7 @@ class DarwinAdvertiseSettings {
   /// still be discoverable via a scan response.
   ///
   /// iOS automatically handles overflow for you in most cases.
+  @Deprecated(_overflowIgnored)
   final List<String>? overflowServiceUuids;
 
   /// Solicited service UUIDs.
@@ -52,6 +65,7 @@ class DarwinAdvertiseSettings {
   /// The Android equivalent is
   /// `AndroidAdvertiseData.serviceSolicitationUuid`, which takes a single UUID
   /// and needs Android 12 or above.
+  @Deprecated(_solicitedIgnored)
   final List<String>? solicitedServiceUuids;
 
   /// The map sent over the method channel to the platform.
@@ -59,8 +73,8 @@ class DarwinAdvertiseSettings {
 
   /// Creates a copy with optional field replacements.
   DarwinAdvertiseSettings copyWith({
-    List<String>? overflowServiceUuids,
-    List<String>? solicitedServiceUuids,
+    @Deprecated(_overflowIgnored) List<String>? overflowServiceUuids,
+    @Deprecated(_solicitedIgnored) List<String>? solicitedServiceUuids,
   }) {
     return DarwinAdvertiseSettings(
       overflowServiceUuids: overflowServiceUuids ?? this.overflowServiceUuids,
