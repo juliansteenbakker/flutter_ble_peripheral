@@ -7,7 +7,7 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 
-class PeripheralAdvertisingCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertiseCallback() {
+class PeripheralAdvertisingCallback(val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertiseCallback() {
     /** Whether Android reported this advertisement started. */
     @Volatile
     var onAir = false

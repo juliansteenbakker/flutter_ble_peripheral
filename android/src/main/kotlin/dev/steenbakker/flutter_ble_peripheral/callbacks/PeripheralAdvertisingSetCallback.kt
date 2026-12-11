@@ -11,7 +11,7 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 
 @RequiresApi(Build.VERSION_CODES.O)
-class PeripheralAdvertisingSetCallback(private val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+class PeripheralAdvertisingSetCallback(val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
     /** Whether this set is on air, as Android last reported it. */
     @Volatile
     var onAir = false
@@ -102,9 +102,15 @@ class PeripheralAdvertisingSetCallback(private val result: StartResult, private 
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingEnabled() status: $advertisingSet, enable $enable, status $status")
         super.onAdvertisingEnabled(advertisingSet, enable, status)
-        // Android disables the set itself once its duration or event count runs out.
-        if (status == ADVERTISE_SUCCESS) onAir = enable
-        peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        if (status != ADVERTISE_SUCCESS) return
+        onAir = enable
+        if (enable) {
+            peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        } else if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
+            // Android disables the set when its duration or event count runs out.
+            // A connected central outlives the advertisement, so connected stays.
+            peripheralStateChangedHandler.publish(PeripheralState.idle)
+        }
     }
 
     /**
