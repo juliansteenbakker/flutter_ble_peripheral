@@ -105,11 +105,6 @@ final class PeripheralController extends ChangeNotifier implements RadioAccess {
   /// Whether a central may connect. A GATT server is pointless without it.
   bool connectable = true;
 
-  /// Whether Apple should also advertise the service in its overflow area,
-  /// which is what lets a backgrounded app stay discoverable to other Apple
-  /// devices.
-  bool useOverflowArea = false;
-
   /// Whether Windows should use an extended advertisement, which carries more
   /// than the legacy 31 bytes.
   bool useExtendedAdvertisement = false;
@@ -221,9 +216,6 @@ final class PeripheralController extends ChangeNotifier implements RadioAccess {
           advertiseResponseData: includeDeviceName
               ? const AndroidAdvertiseData(includeDeviceName: true)
               : null,
-        ),
-        darwinSettings: DarwinAdvertiseSettings(
-          overflowServiceUuids: useOverflowArea ? [serviceUuid] : null,
         ),
         windowsSettings: WindowsAdvertiseSettings(
           timeout: timeout,
