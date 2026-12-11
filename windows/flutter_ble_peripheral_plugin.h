@@ -73,11 +73,35 @@ namespace flutter_ble_peripheral {
             const flutter::MethodCall<flutter::EncodableValue>& method_call,
             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
-        // Builds the advertisement payload from the arguments Dart sent, and
-        // reports whether the publisher ended up with anything to carry. It can
-        // come out empty only when a GATT service is served alongside it, which
-        // puts itself on air.
-        bool BuildAdvertisement(const EncodableMap& arguments, bool serving_gatt);
+        // Serve start and stop once the radio has been looked up.
+        void HandleStart(
+            const EncodableValue& call_arguments,
+            std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+        void HandleStop(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+        // The advertisement payload Dart asked for, read and checked before
+        // anything on the publisher changes.
+        struct AdvertisementRequest {
+            std::chrono::milliseconds timeout{ 0 };
+            std::optional<std::vector<uint8_t>> manufacturer_data;
+            uint16_t manufacturer_id = 0;
+            // The whole service data section, uuid included.
+            std::optional<std::vector<uint8_t>> service_data;
+            uint8_t service_data_type = 0;
+
+            // It can come out empty only when a GATT service is served alongside
+            // it, which puts itself on air.
+            bool HasPayload() const { return manufacturer_data || service_data; }
+        };
+
+        // Reads the payload from the arguments Dart sent, throwing
+        // InvalidArgument on anything malformed.
+        static AdvertisementRequest ParseAdvertisement(
+            const EncodableMap& arguments, bool serving_gatt);
+
+        // Puts a parsed payload, and the Windows settings, on the publisher.
+        void ApplyAdvertisement(
+            const AdvertisementRequest& request, const EncodableMap& arguments);
 
         // Applies the WindowsAdvertiseSettings fields, which sit on the publisher
         // rather than on the advertisement.
@@ -232,6 +256,9 @@ namespace flutter_ble_peripheral {
         // peripheral role missing when it is only late, the way start() is held
         // back rather than dropped.
         void WhenRadioReady(std::function<void()> work);
+
+        // Looks the radio up again when none was found, without waiting on it.
+        void LookUpMissingRadio();
 
         // Starts the countdown that ends the advertisement just started, if the
         // settings asked for one.
