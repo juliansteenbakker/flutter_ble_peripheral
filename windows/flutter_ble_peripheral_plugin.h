@@ -233,6 +233,9 @@ namespace flutter_ble_peripheral {
         // back rather than dropped.
         void WhenRadioReady(std::function<void()> work);
 
+        // Looks the radio up again when none was found, without waiting on it.
+        void LookUpMissingRadio();
+
         // Starts the countdown that ends the advertisement just started, if the
         // settings asked for one.
         void ArmAdvertiseTimeout();

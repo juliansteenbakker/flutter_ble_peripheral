@@ -173,8 +173,8 @@ namespace flutter_ble_peripheral {
     winrt::fire_and_forget FlutterBlePeripheralPlugin::InitializeAsync() {
         auto alive = alive_;
         auto ui_thread = ui_thread_;
-        // Found into a local: the plugin may be gone by the time the lookup
-        // comes back, so nothing is stored on it until the flag says it is not.
+        // Found into a local and only stored on the UI thread, since a lookup
+        // run again later races the method handler reading the radio.
         Radio found{ nullptr };
         try {
             auto bluetoothAdapter = co_await BluetoothAdapter::GetDefaultAsync();
@@ -202,8 +202,8 @@ namespace flutter_ble_peripheral {
         try {
             co_await ui_thread;
             if (!*alive) co_return;
-            bluetoothRadio = found;
-            if (bluetoothRadio) {
+            if (found && !bluetoothRadio) {
+                bluetoothRadio = found;
                 radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
             }
             if (!StartPendingAdvertisement()) {
@@ -229,7 +229,18 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    void FlutterBlePeripheralPlugin::LookUpMissingRadio() {
+        // An adapter that turns up after launch, a dongle plugged in later or a
+        // driver slow at boot, is only found by looking again. The Radio object
+        // itself survives Bluetooth being turned off and on.
+        if (radio_looked_up_ && !bluetoothRadio) {
+            radio_looked_up_ = false;
+            InitializeAsync();
+        }
+    }
+
     void FlutterBlePeripheralPlugin::WhenRadioReady(std::function<void()> work) {
+        LookUpMissingRadio();
         if (radio_looked_up_) {
             work();
             return;
@@ -969,6 +980,7 @@ namespace flutter_ble_peripheral {
         const flutter::MethodCall<flutter::EncodableValue>& method_call,
         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (method_call.method_name().compare("start") == 0) {
+            LookUpMissingRadio();
             try {
                 if (!bluetoothLEPublisher) {
                     bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
