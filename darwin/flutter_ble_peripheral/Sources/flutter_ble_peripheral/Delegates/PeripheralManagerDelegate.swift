@@ -7,6 +7,11 @@
 
 import Foundation
 import CoreBluetooth
+#if os(iOS)
+import Flutter
+#else
+import FlutterMacOS
+#endif
 
 extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
 
@@ -24,6 +29,15 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state != .poweredOn {
+            abandonStartsWithoutRadio()
+        }
+        // Unknown is left alone: it is also the state before the first update,
+        // which comes after a background restore has handed the service back.
+        if peripheral.state != .poweredOn && peripheral.state != .unknown {
+            resetAfterPowerLoss()
+        }
+
         var state: PeripheralState
         switch peripheral.state {
         case .poweredOn:
@@ -62,7 +76,19 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: (any Error)?) {
         print("[flutter_ble_peripheral] didStartAdvertising:", error ?? "success")
 
-        guard error == nil else {
+        guard finishStartInFlight(started: error == nil) else { return }
+
+        if let error = error {
+            // Nothing went on air, so the state goes back to where it was before
+            // the start, as it does on Android.
+            if !anySubscribed {
+                stateChangedHandler.publishPeripheralState(state: .idle)
+            }
+            answerWaitingStart(FlutterError(
+                code: String((error as NSError).code),
+                message: error.localizedDescription,
+                details: "startAdvertising"
+            ))
             return
         }
 
@@ -72,6 +98,8 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
         if anySubscribed {
             stateChangedHandler.publishPeripheralState(state: .connected)
         }
+
+        answerWaitingStart(PeripheralBluetoothState.Ready.rawValue)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -99,38 +127,56 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         print("[flutter_ble_peripheral] didReceiveWrite:", requests)
 
+        // Core Bluetooth takes one answer per callback, given with the first
+        // request, and the batch succeeds or fails as a whole. So every request
+        // is checked before anything reaches Dart.
+        guard let first = requests.first else { return }
+
+        // A long write arrives as several requests on one characteristic, each
+        // with its offset, and is published as the one value they make up.
+        var values: [CBUUID: Data] = [:]
+        var order: [CBUUID] = []
+
         for request in requests {
             print("[flutter_ble_peripheral] write request:", request)
 
             connectedCentrals.insert(request.central.identifier)
 
-            let characteristic = request.characteristic
-            guard let data = request.value else {
-                print("[flutter_ble_peripheral] request.value is nil")
-                peripheralManager.respond(to: request, withResult: .invalidAttributeValueLength)
+            let uuid = request.characteristic.uuid
+
+            // Only a characteristic Dart asked to be writable takes a write.
+            guard writableUuids.contains(uuid) else {
+                print("[flutter_ble_peripheral] Write not supported on characteristic: \(uuid)")
+                peripheralManager.respond(to: first, withResult: .writeNotPermitted)
                 return
             }
 
-            // Only a characteristic Dart asked to be writable takes a write.
-            if writableUuids.contains(characteristic.uuid) {
-                print("[flutter_ble_peripheral] Received \(data.count) bytes on \(characteristic.uuid)")
-
-                if data.count > 0 {
-                    // Publish received data to Flutter
-                    dataReceivedHandler?.publishData(
-                        characteristicUuid: characteristic.uuid,
-                        data: data
-                    )
-                }
-
-                // Respond with success
-                peripheralManager.respond(to: request, withResult: .success)
-            } else {
-                // Write not supported on other characteristics
-                print("[flutter_ble_peripheral] Write not supported on characteristic: \(characteristic.uuid)")
-                peripheralManager.respond(to: request, withResult: .writeNotPermitted)
+            guard let data = request.value else {
+                print("[flutter_ble_peripheral] request.value is nil")
+                peripheralManager.respond(to: first, withResult: .invalidAttributeValueLength)
+                return
             }
+
+            var value = values[uuid] ?? Data()
+            guard request.offset <= value.count else {
+                peripheralManager.respond(to: first, withResult: .invalidOffset)
+                return
+            }
+            if values[uuid] == nil { order.append(uuid) }
+            value.replaceSubrange(
+                request.offset..<min(value.count, request.offset + data.count),
+                with: data
+            )
+            values[uuid] = value
         }
+
+        for uuid in order {
+            guard let value = values[uuid], !value.isEmpty else { continue }
+            print("[flutter_ble_peripheral] Received \(value.count) bytes on \(uuid)")
+            dataReceivedHandler?.publishData(characteristicUuid: uuid, data: value)
+        }
+
+        peripheralManager.respond(to: first, withResult: .success)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
@@ -156,9 +202,18 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
 
         guard notifyingUuids.contains(characteristic.uuid) else { return }
 
-        // Remove from subscriptions and connected centrals
         subscriptions[characteristic.uuid]?.remove(central.identifier)
-        connectedCentrals.remove(central.identifier)
+
+        // A central still subscribed to another characteristic is still there.
+        if !subscriptions.values.contains(where: { $0.contains(central.identifier) }) {
+            connectedCentrals.remove(central.identifier)
+        }
+
+        // Payloads still queued were meant for the centrals that left, and would
+        // otherwise go to whoever subscribes next.
+        if subscriptions[characteristic.uuid]?.isEmpty ?? true {
+            notifyQueues[characteristic.uuid] = nil
+        }
         publishSubscription(characteristic.uuid)
 
         let count = subscriptions[characteristic.uuid]?.count ?? 0
@@ -184,6 +239,11 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     ) {
         if let error = error {
             print("[flutter_ble_peripheral] Failed to add service \(service.uuid):", error)
+            // Forgotten, so the next start adds it again rather than taking it
+            // for already served.
+            if service === currentService {
+                clearServedState()
+            }
         } else {
             print("[flutter_ble_peripheral] Serving \(service.uuid)")
         }
