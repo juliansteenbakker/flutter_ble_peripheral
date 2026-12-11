@@ -148,6 +148,20 @@ class FlutterBlePeripheralPlugin :
         else PeripheralState.poweredOff
     }
 
+    /** Whether an advertisement started by this plugin is on air. */
+    private fun isOnAir(): Boolean =
+        advertisingCallback?.onAir == true || advertisingSetCallback?.onAir == true
+
+    /**
+     * Move off advertising when nothing is on air any more, such as after a
+     * start that failed once the advertisement it replaced was already stopped.
+     */
+    private fun publishIfOffAir() {
+        if (peripheralStateChangedHandler.state == PeripheralState.advertising && !isOnAir()) {
+            peripheralStateChangedHandler.publish(availabilityState())
+        }
+    }
+
     /**
      * Publish the state derived from the adapter and the granted permissions.
      *
@@ -179,6 +193,9 @@ class FlutterBlePeripheralPlugin :
             mtuChangedHandler,
             subscriptionChangedHandler
         )
+        flutterBlePeripheralManager?.stateWithoutCentrals = {
+            if (isOnAir()) PeripheralState.advertising else availabilityState()
+        }
 
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -371,8 +388,10 @@ class FlutterBlePeripheralPlugin :
             startAdvertising(call, startResult)
         } catch (e: BluetoothOffException) {
             startResult.success(PeripheralBluetoothState.TurnedOff.ordinal)
+            publishIfOffAir()
         } catch (e: Exception) {
             startResult.error("startAdvertising", e.message, null)
+            publishIfOffAir()
         }
     }
 
@@ -549,6 +568,7 @@ class FlutterBlePeripheralPlugin :
             startResult.timeoutAfter(START_TIMEOUT_MS) {
                 flutterBlePeripheralManager?.stopAdvertisementSet(callback)
                 if (advertisingSetCallback === callback) advertisingSetCallback = null
+                publishIfOffAir()
             }
         } else {
             // Setup the advertiseSettings
@@ -584,6 +604,7 @@ class FlutterBlePeripheralPlugin :
             startResult.timeoutAfter(START_TIMEOUT_MS) {
                 flutterBlePeripheralManager?.stopAdvertisement(callback)
                 if (advertisingCallback === callback) advertisingCallback = null
+                publishIfOffAir()
             }
             // Android ends a legacy advertisement when its timeout runs out without
             // calling back, so the state is moved on here.

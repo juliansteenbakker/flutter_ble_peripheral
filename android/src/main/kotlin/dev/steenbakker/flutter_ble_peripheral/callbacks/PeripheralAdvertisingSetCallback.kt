@@ -12,6 +12,11 @@ import io.flutter.Log
 
 @RequiresApi(Build.VERSION_CODES.O)
 class PeripheralAdvertisingSetCallback(val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+    /** Whether this set is on air, as Android last reported it. */
+    @Volatile
+    var onAir = false
+        private set
+
     /**
      * Callback triggered in response to {@link BluetoothLeAdvertiser#startAdvertisingSet}
      * indicating result of the operation. If status is ADVERTISE_SUCCESS, then advertisingSet
@@ -30,6 +35,7 @@ class PeripheralAdvertisingSetCallback(val result: StartResult, private val peri
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingSetStarted() status: $advertisingSet, txPOWER $txPower, status $status")
         super.onAdvertisingSetStarted(advertisingSet, txPower, status)
+        onAir = status == ADVERTISE_SUCCESS || status == ADVERTISE_FAILED_ALREADY_STARTED
         var statusText = ""
         when (status) {
             ADVERTISE_SUCCESS -> {
@@ -77,6 +83,7 @@ class PeripheralAdvertisingSetCallback(val result: StartResult, private val peri
     override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
         Log.i("FlutterBlePeripheral", "onAdvertisingSetStopped() status: $advertisingSet")
         super.onAdvertisingSetStopped(advertisingSet)
+        onAir = false
         peripheralStateChangedHandler.publish(PeripheralState.idle)
     }
 
@@ -96,6 +103,7 @@ class PeripheralAdvertisingSetCallback(val result: StartResult, private val peri
         Log.i("FlutterBlePeripheral", "onAdvertisingEnabled() status: $advertisingSet, enable $enable, status $status")
         super.onAdvertisingEnabled(advertisingSet, enable, status)
         if (status != ADVERTISE_SUCCESS) return
+        onAir = enable
         if (enable) {
             peripheralStateChangedHandler.publish(PeripheralState.advertising)
         } else if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
