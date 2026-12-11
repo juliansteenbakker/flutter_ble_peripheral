@@ -51,6 +51,7 @@ void main() {
   late FakeEventChannel state;
   late FakeEventChannel data;
   late FakeEventChannel subscription;
+  late FakeEventChannel mtu;
   final subscriptions = <StreamSubscription<dynamic>>[];
 
   setUp(() {
@@ -58,6 +59,7 @@ void main() {
     data = FakeEventChannel('$prefix/ble_data_received')..install();
     subscription = FakeEventChannel('$prefix/ble_subscription_changed')
       ..install();
+    mtu = FakeEventChannel('$prefix/ble_mtu_changed')..install();
   });
 
   tearDown(() async {
@@ -68,6 +70,7 @@ void main() {
     state.uninstall();
     data.uninstall();
     subscription.uninstall();
+    mtu.uninstall();
   });
 
   List<T> collect<T>(Stream<T> stream) {
@@ -167,6 +170,22 @@ void main() {
       perCharacteristic.map((e) => (e.characteristicUuid, e.subscribed)),
       [('b', false), ('a', false)],
     );
+  });
+
+  test('a late MTU listener waits for the next MTU', () async {
+    final first = collect(blePeripheral.onMtuChanged);
+    await pumpEventQueue();
+    mtu.emit(185);
+    await pumpEventQueue();
+
+    final late = collect(blePeripheral.onMtuChanged);
+    await pumpEventQueue();
+    mtu.emit(247);
+    await pumpEventQueue();
+
+    expect(mtu.listens, 1);
+    expect(first, [185, 247]);
+    expect(late, [247]);
   });
 
   test('forgets the state once nobody listens', () async {

@@ -64,7 +64,12 @@ class FlutterBlePeripheral {
   // Each channel is listened to once and shared by its getters, since a
   // second receiveBroadcastStream on the same channel takes over the native
   // handler and starves the first.
-  late final _mtuEvents = _SharedEventStream(_mtuChangedEventChannel);
+  // The MTU is not replayed: it outlives the central it belonged to, and
+  // nothing here tells when that one left.
+  late final _mtuEvents = _SharedEventStream(
+    _mtuChangedEventChannel,
+    remember: false,
+  );
   late final _stateEvents = _SharedEventStream(_stateChangedEventChannel);
   late final _dataEvents = _SharedEventStream(
     _dataReceivedEventChannel,
