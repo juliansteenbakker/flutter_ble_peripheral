@@ -661,6 +661,12 @@ class FlutterBlePeripheralPlugin :
                 }
                 return
             }
+            // Android 13 turned BluetoothAdapter.enable() into a no-op, so without
+            // asking nothing turns the adapter on.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                safeResult(result) { result.success(false) }
+                return
+            }
             flutterBlePeripheralManager!!.enableBluetooth(activityBinding!!.activity, null)
         }
 
