@@ -129,6 +129,7 @@ namespace flutter_ble_peripheral {
                     std::unique_ptr<flutter::EventSink<>>&& events)
                 -> std::unique_ptr<flutter::StreamHandlerError<>> {
                     plugin_pointer->subscription_sink_ = std::move(events);
+                    plugin_pointer->SendCurrentSubscriptions();
                     return nullptr;
                 },
                 [plugin_pointer = plugin.get()](const flutter::EncodableValue*)
@@ -1791,6 +1792,24 @@ namespace flutter_ble_peripheral {
         if (state_changed_sink_) {
             state_changed_sink_->Success(
                 flutter::EncodableValue(static_cast<int>(peripheral_state_)));
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::SendCurrentSubscriptions() {
+        if (!subscription_sink_) return;
+        std::vector<winrt::guid> subscribed;
+        {
+            std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+            for (const auto& entry : gatt_characteristics_) {
+                if (entry.subscribed) subscribed.push_back(entry.uuid);
+            }
+        }
+        for (const auto& uuid : subscribed) {
+            subscription_sink_->Success(EncodableValue(EncodableMap{
+                { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
+                { EncodableValue("subscribed"), EncodableValue(true) },
+                { EncodableValue("anySubscribed"), EncodableValue(true) },
+            }));
         }
     }
 
