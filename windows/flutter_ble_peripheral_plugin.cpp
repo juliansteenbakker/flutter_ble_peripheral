@@ -1305,6 +1305,8 @@ namespace flutter_ble_peripheral {
             // Switch back to UI thread before sending to Flutter
             co_await ui_thread_;
             if (!*alive) co_return;
+            // A publisher that was replaced can still have a status in flight.
+            if (sender != bluetoothLEPublisher) co_return;
             PublishState(peripheralState);
 
             if (status == BluetoothLEAdvertisementPublisherStatus::Started) {
@@ -1313,10 +1315,18 @@ namespace flutter_ble_peripheral {
                 });
             }
             else if (status == BluetoothLEAdvertisementPublisherStatus::Aborted) {
-                AnswerWaitingStart([error](flutter::MethodResult<EncodableValue>& waiting) {
-                    waiting.Error("start_failed",
-                        "Windows refused the advertisement: " + DescribeBluetoothError(error));
-                });
+                bool answered = AnswerWaitingStart(
+                    [error](flutter::MethodResult<EncodableValue>& waiting) {
+                        waiting.Error("start_failed",
+                            "Windows refused the advertisement: " + DescribeBluetoothError(error));
+                    });
+                // Torn down the same as a start that timed out, so the service
+                // and the advertise timeout do not outlive the failed start.
+                if (answered) {
+                    advertisement_token_++;
+                    gatt_request_.reset();
+                    StopGattServer();
+                }
             }
         }
         catch (...) {
@@ -1343,14 +1353,14 @@ namespace flutter_ble_peripheral {
         TimeOutWaitingStart(++waiting_start_id_);
     }
 
-    void FlutterBlePeripheralPlugin::AnswerWaitingStart(
+    bool FlutterBlePeripheralPlugin::AnswerWaitingStart(
         const std::function<void(flutter::MethodResult<EncodableValue>&)>& answer) {
         auto waiting = std::move(waiting_start_);
         waiting_start_ = nullptr;
-        if (waiting && *waiting) {
-            answer(**waiting);
-            waiting->reset();
-        }
+        if (!waiting || !*waiting) return false;
+        answer(**waiting);
+        waiting->reset();
+        return true;
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutWaitingStart(uint32_t id) {

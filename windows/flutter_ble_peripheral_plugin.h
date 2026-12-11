@@ -251,8 +251,9 @@ namespace flutter_ble_peripheral {
         // or Aborted, or after kStartTimeout, the way Android and Apple wait.
         void AnswerStart(SharedResult result, BluetoothPeripheralState state);
 
-        // Answers the start waiting on the publisher, if there is one.
-        void AnswerWaitingStart(
+        // Answers the start waiting on the publisher, if there is one, and
+        // reports whether there was.
+        bool AnswerWaitingStart(
             const std::function<void(flutter::MethodResult<flutter::EncodableValue>&)>& answer);
         winrt::fire_and_forget TimeOutWaitingStart(uint32_t id);
         static std::string DescribeBluetoothError(BluetoothError error);
