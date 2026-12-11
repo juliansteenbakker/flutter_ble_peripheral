@@ -103,6 +103,11 @@ class FlutterBlePeripheral {
   /// returned when the radio is not up yet; the advertisement is queued and
   /// starts as soon as it is. A platform that refuses the advertisement
   /// outright throws a [PlatformException] instead.
+  ///
+  /// On Android it asks for the missing permissions first, and when Bluetooth
+  /// is off it shows the system dialog asking to turn it on, answering
+  /// [PeripheralBluetoothState.turnedOff] if the user declines. Without an
+  /// activity, as in a background service, nothing is asked.
   Future<PeripheralBluetoothState> start({
     required AdvertiseDataCore advertiseData,
 
