@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothProfile
 import android.os.Handler
@@ -87,8 +88,8 @@ class GattServerCallback(
     var onSubscriptionChanged: (uuid: UUID, subscribed: Boolean, anySubscribed: Boolean) -> Unit =
             { _, _, _ -> }
 
-    /** Called with whether the stack accepted the service that was last added. */
-    var onServiceAdded: (success: Boolean) -> Unit = { }
+    /** Called with the service the stack answered for and whether it accepted it. */
+    var onServiceAdded: (service: BluetoothGattService?, success: Boolean) -> Unit = { _, _ -> }
 
     /**
      * Switch to the characteristics of a replacement service. Every subscription
@@ -162,14 +163,14 @@ class GattServerCallback(
      * Without this a rejected service simply never appears, and the peripheral
      * advertises a service uuid it does not actually serve.
      */
-    override fun onServiceAdded(status: Int, service: android.bluetooth.BluetoothGattService?) {
+    override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
         super.onServiceAdded(status, service)
         if (status == BluetoothGatt.GATT_SUCCESS) {
             Log.i(tag, "Serving ${service?.uuid}")
         } else {
             Log.e(tag, "Failed to add service ${service?.uuid}, status $status")
         }
-        onServiceAdded(status == BluetoothGatt.GATT_SUCCESS)
+        onServiceAdded(service, status == BluetoothGatt.GATT_SUCCESS)
     }
 
     override fun onCharacteristicReadRequest(

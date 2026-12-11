@@ -135,6 +135,23 @@ class FlutterBlePeripheralManager(
     /** The service the stack accepted, so a start asking for the same one keeps it. */
     private var servedRequest: GattServiceRequest? = null
 
+    /** A service the stack has not answered for yet, with the start waiting on it. */
+    private class PendingServiceAdd(
+        val service: BluetoothGattService,
+        val request: GattServiceRequest,
+        var onResult: ((String?) -> Unit)?
+    )
+
+    /**
+     * The stack takes one service add at a time and answers it with whichever
+     * service is pending by then, so a second add waits in [queuedAdd] until
+     * the first one is answered.
+     */
+    private var pendingAdd: PendingServiceAdd? = null
+    private var queuedAdd: Pair<GattServiceRequest, (String?) -> Unit>? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     // Permissions for Bluetooth API > 31
     @RequiresApi(Build.VERSION_CODES.S)
     private fun hasBluetoothAdvertisePermission(context: Context): Boolean {
@@ -176,7 +193,7 @@ class FlutterBlePeripheralManager(
      * @param peripheralResponse Optional scan response data
      * @param mAdvertiseCallback Callback for advertising events
      * @param gattService Optional GATT service to serve alongside the advertisement
-     * @param onServiceAdded Called on the main thread with null once the service is served, or with why not
+     * @param onServiceAdded Called on the main thread as [addService] describes
      */
     fun start(
         peripheralData: AdvertiseData,
@@ -214,7 +231,7 @@ class FlutterBlePeripheralManager(
      * @param duration Duration in 10ms units (0 = no time limit)
      * @param mAdvertiseSetCallback Callback for advertising set events
      * @param gattService Optional GATT service to serve alongside the advertisement
-     * @param onServiceAdded Called on the main thread with null once the service is served, or with why not
+     * @param onServiceAdded Called on the main thread as [addService] describes
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun startSet(
@@ -289,10 +306,26 @@ class FlutterBlePeripheralManager(
      * Serve the GATT service Dart asked for, replacing the one served before.
      *
      * @param request The service and characteristic uuids chosen by the caller
-     * @param onResult Called on the main thread with null once the service is served, or with why not
-     * @throws IllegalStateException when the server cannot be opened or refuses the service outright
+     * @param onResult Called on the main thread with null once the service is served or a newer start
+     * replaced this one, or with why it is not served
+     * @throws IllegalStateException when the server cannot be opened
      */
     fun addService(request: GattServiceRequest, onResult: (error: String?) -> Unit) {
+        val pending = pendingAdd
+        if (pending != null) {
+            // Only a newer start adds a service, so the older ones stop waiting.
+            pending.onResult?.invoke(null)
+            queuedAdd?.second?.invoke(null)
+            if (pending.request == request) {
+                pending.onResult = onResult
+                queuedAdd = null
+            } else {
+                pending.onResult = null
+                queuedAdd = request to onResult
+            }
+            return
+        }
+
         if (request == servedRequest) {
             onResult(null)
             return
@@ -317,6 +350,12 @@ class FlutterBlePeripheralManager(
             created.onNotificationSent = { device -> onNotificationSent(device) }
             created.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
                 subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
+            }
+            // The stack answers on a binder thread. A server closed since then is ignored.
+            created.onServiceAdded = { service, success ->
+                mainHandler.post {
+                    if (gattServerCallback === created) onServiceAdded(service, success)
+                }
             }
             gattServerCallback = created
         }
@@ -370,22 +409,45 @@ class FlutterBlePeripheralManager(
             servedCharacteristics[wanted.uuid] = characteristic
         }
 
-        // The stack answers on a binder thread; the answer is handed on from the main one.
-        callback.onServiceAdded = { success ->
-            Handler(Looper.getMainLooper()).post {
-                if (success) {
-                    servedRequest = request
-                    onResult(null)
-                } else {
-                    onResult("Android refused to add the GATT service $serviceUuid")
-                }
-            }
-        }
+        pendingAdd = PendingServiceAdd(service, request, onResult)
         if (!server.addService(service)) {
-            callback.onServiceAdded = { }
-            throw IllegalStateException("Android refused to add the GATT service $serviceUuid")
+            pendingAdd = null
+            forgetService()
+            mainHandler.post { onResult("Android refused to add the GATT service $serviceUuid") }
+            return
         }
         Log.i(TAG, "Adding GATT service $serviceUuid with ${request.characteristics.size} characteristic(s)")
+    }
+
+    private fun onServiceAdded(service: BluetoothGattService?, success: Boolean) {
+        val pending = pendingAdd
+        if (pending == null || service?.uuid != pending.service.uuid) return
+        pendingAdd = null
+
+        if (success) {
+            servedRequest = pending.request
+            pending.onResult?.invoke(null)
+        } else {
+            forgetService()
+            pending.onResult?.invoke("Android refused to add the GATT service ${pending.request.serviceUuid}")
+        }
+
+        queuedAdd?.let { (request, onResult) ->
+            queuedAdd = null
+            try {
+                addService(request, onResult)
+            } catch (e: IllegalStateException) {
+                onResult(e.message)
+            }
+        }
+    }
+
+    /** Drop the layout of a service the stack did not take. */
+    private fun forgetService() {
+        servedRequest = null
+        servedCharacteristics.clear()
+        notifyingUuids.clear()
+        gattServerCallback?.serve(emptyList())
     }
 
     /**
@@ -476,6 +538,10 @@ class FlutterBlePeripheralManager(
             // Closing drops every central without a callback, so their
             // subscriptions are reported as ended here.
             gattServerCallback?.clearSubscriptions()
+            val waiting = listOfNotNull(pendingAdd?.onResult, queuedAdd?.second)
+            pendingAdd = null
+            queuedAdd = null
+            waiting.forEach { it(null) }
             mBluetoothGattServer?.clearServices()
             mBluetoothGattServer?.close()
             mBluetoothGattServer = null
