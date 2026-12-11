@@ -196,6 +196,11 @@ class FlutterBlePeripheralPlugin :
             // Receiver was not registered.
         }
 
+        // Nothing could stop them once the manager is gone: the advertisement would
+        // stay on air and the GATT server would keep serving with no engine behind it.
+        stopPreviousAdvertisement()
+        flutterBlePeripheralManager?.closeGattServer()
+
         methodChannel.setMethodCallHandler(null)
         flutterBlePeripheralManager = null
         context = null
