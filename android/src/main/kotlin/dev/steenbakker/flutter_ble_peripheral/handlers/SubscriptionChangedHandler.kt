@@ -29,6 +29,9 @@ class SubscriptionChangedHandler(
     /** The last value published per characteristic, so only changes are sent. */
     private val subscribed = mutableMapOf<UUID, Boolean>()
 
+    /** Whether anything was subscribed as of the last event, replayed with the map. */
+    private var anySubscribed = false
+
     /** Event channel used to communicate with Flutter. */
     private val eventChannel = EventChannel(
         flutterPluginBinding.binaryMessenger,
@@ -48,8 +51,11 @@ class SubscriptionChangedHandler(
      * @param anySubscribed Whether any characteristic has a subscriber.
      */
     fun publish(uuid: UUID, subscribed: Boolean, anySubscribed: Boolean) {
-        if (this.subscribed[uuid] == subscribed) return
-        this.subscribed[uuid] = subscribed
+        synchronized(this.subscribed) {
+            if (this.subscribed[uuid] == subscribed) return
+            this.subscribed[uuid] = subscribed
+            this.anySubscribed = anySubscribed
+        }
         val event = mapOf(
             "characteristicUuid" to uuid.toString(),
             "subscribed" to subscribed,
@@ -62,6 +68,25 @@ class SubscriptionChangedHandler(
 
     override fun onListen(event: Any?, eventSink: EventChannel.EventSink?) {
         this.eventSink = eventSink
+        // A central may have subscribed before Dart listened, so the listener
+        // starts from the current state rather than the next change.
+        val current = synchronized(subscribed) { subscribed.toMap() to anySubscribed }
+        for ((uuid, isSubscribed) in current.first) {
+            if (!isSubscribed) continue
+            eventSink?.success(mapOf(
+                "characteristicUuid" to uuid.toString(),
+                "subscribed" to true,
+                "anySubscribed" to current.second,
+            ))
+        }
+    }
+
+    /** Forgets every subscription, once the GATT server is closed. */
+    fun clear() {
+        synchronized(subscribed) {
+            subscribed.clear()
+            anySubscribed = false
+        }
     }
 
     override fun onCancel(event: Any?) {
