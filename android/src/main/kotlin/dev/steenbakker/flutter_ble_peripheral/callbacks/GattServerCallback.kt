@@ -54,6 +54,9 @@ class GattServerCallback(
     private companion object {
         /** Client Characteristic Configuration Descriptor. */
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        /** The ATT MTU a link starts with until the central negotiates another. */
+        const val DEFAULT_MTU = 23
     }
 
     private val tag = "GattServerCallback"
@@ -85,6 +88,12 @@ class GattServerCallback(
      * execute, keyed here by device address and characteristic uuid.
      */
     private val preparedWrites = mutableMapOf<Pair<String, UUID>, ByteArrayOutputStream>()
+
+    /**
+     * The MTU of each central whose connection this server saw, keyed by device
+     * address. Only touched on the main thread, where `sendData` reads it.
+     */
+    private val mtus = mutableMapOf<String, Int>()
 
     /** Sends a response to a central. Set by the manager that owns the server. */
     var sendResponse: (device: BluetoothDevice?, requestId: Int, status: Int, offset: Int, value: ByteArray?) -> Unit =
@@ -148,6 +157,7 @@ class GattServerCallback(
                 BluetoothProfile.STATE_CONNECTED -> {
                     Log.i(tag, "Device connected: ${device.address}")
                     connectedDevices.add(device)
+                    mtus.getOrPut(device.address) { DEFAULT_MTU }
                     peripheralStateChangedHandler.publish(PeripheralState.connected)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
@@ -167,6 +177,7 @@ class GattServerCallback(
                     preparedWrites.keys.filter { it.first == device.address }
                             .forEach { preparedWrites.remove(it) }
                     indicatedDevices.removeAll { it.first == device.address }
+                    mtus.remove(device.address)
                     onDisconnected(device)
                     if (connectedDevices.isEmpty()) {
                         peripheralStateChangedHandler.publish(PeripheralState.advertising)
@@ -359,6 +370,7 @@ class GattServerCallback(
 
         main.post {
             if (retired) return@post
+            device?.address?.let { mtus[it] = mtu }
             mtuChangedHandler?.publish(mtu)
         }
     }
@@ -423,6 +435,12 @@ class GattServerCallback(
     /** The centrals subscribed to any characteristic of this service. */
     fun getSubscribedDevices(): Set<BluetoothDevice> =
             subscribedDevices.values.flatten().toSet()
+
+    /**
+     * The ATT MTU of the link to [device], or null for a link that was already up
+     * before this server opened, whose MTU exchange it never saw.
+     */
+    fun getMtu(device: BluetoothDevice): Int? = mtus[device.address]
 
     /** Whether [device] enabled indications rather than notifications on [uuid]. */
     fun wantsIndication(device: BluetoothDevice, uuid: UUID): Boolean =
