@@ -37,8 +37,10 @@ class AdvertiseDataCore {
 
   /// Specifies a single service UUID to be advertised.
   ///
-  /// Supported on all platforms. If [serviceUuids] is specified, this field may
-  /// be ignored depending on the platform.
+  /// If [serviceUuids] is specified, this field may be ignored depending on the
+  /// platform. Windows validates it but does not advertise it, since a legacy
+  /// Windows advertisement refuses service uuids; serve a `gattServer` there to
+  /// put a service uuid on air.
   final String? serviceUuid;
 
   /// Specifies multiple service UUIDs to be advertised.
@@ -48,6 +50,9 @@ class AdvertiseDataCore {
   /// Each entry may be a 128 bit UUID (dashed or undashed), or a 16 bit
   /// ("A1B2") or 32 bit ("A1B2C3D4") short form resolved against the Bluetooth
   /// Base UUID and advertised as a compact 16 or 32 bit service UUID.
+  ///
+  /// Windows validates these but does not advertise them, the same as
+  /// [serviceUuid].
   final List<String>? serviceUuids;
 
   /// The local name to broadcast.
@@ -56,7 +61,8 @@ class AdvertiseDataCore {
   /// - iOS/macOS: sets `CBAdvertisementDataLocalNameKey`, where at most 10
   ///   bytes are recommended
   /// - Android: does not work, use `AndroidAdvertiseData.includeDeviceName`
-  /// - Windows: sets the local name in the advertisement
+  /// - Windows: not advertised, since a legacy Windows advertisement refuses a
+  ///   local name
   final String? localName;
 
   /// The manufacturer ID assigned by the Bluetooth SIG.

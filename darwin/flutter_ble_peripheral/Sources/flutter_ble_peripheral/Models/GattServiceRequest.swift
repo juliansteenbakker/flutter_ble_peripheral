@@ -126,4 +126,7 @@ enum SendResult {
 
     /// Nobody is subscribed to the characteristic, so nothing can be sent.
     case notSubscribed
+
+    /// The payload is longer than a subscribed central takes in one notification.
+    case tooLarge(maximum: Int)
 }

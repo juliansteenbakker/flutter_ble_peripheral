@@ -808,38 +808,57 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    // Completes a request's deferral, which throws once the request is gone.
+    void CompleteDeferral(winrt::Windows::Foundation::Deferral const& deferral) {
+        if (!deferral) return;
+        try {
+            deferral.Complete();
+        }
+        catch (...) {
+            // Already answered or timed out.
+        }
+    }
+
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnReadRequested(
         GattLocalCharacteristic const& characteristic,
         GattReadRequestedEventArgs const& args) {
         auto lifetime = alive_;
-        auto uuid = characteristic.Uuid();
-        auto deferral = args.GetDeferral();
-        auto request = co_await args.GetRequestAsync();
-        if (request && lifetime->load()) {
-            // A value longer than the MTU is fetched in pieces, each with a
-            // larger offset, so only the tail is answered each time. This runs off
-            // the UI thread, where sendData replaces the payload, so the tail is
-            // taken under the lock rather than answered from the payload itself.
-            auto offset = static_cast<size_t>(request.Offset());
-            std::optional<std::vector<uint8_t>> tail;
-            {
-                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
-                const auto* entry = FindCharacteristic(uuid);
-                if (entry && offset <= entry->last_sent.size()) {
-                    tail.emplace(entry->last_sent.begin() + offset, entry->last_sent.end());
+        winrt::Windows::Foundation::Deferral deferral{ nullptr };
+        // An exception leaving a fire_and_forget coroutine ends the process, and
+        // answering a central that has just disconnected can throw.
+        try {
+            auto uuid = characteristic.Uuid();
+            deferral = args.GetDeferral();
+            auto request = co_await args.GetRequestAsync();
+            if (request && lifetime->load()) {
+                // A value longer than the MTU is fetched in pieces, each with a
+                // larger offset, so only the tail is answered each time. This runs off
+                // the UI thread, where sendData replaces the payload, so the tail is
+                // taken under the lock rather than answered from the payload itself.
+                auto offset = static_cast<size_t>(request.Offset());
+                std::optional<std::vector<uint8_t>> tail;
+                {
+                    std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                    const auto* entry = FindCharacteristic(uuid);
+                    if (entry && offset <= entry->last_sent.size()) {
+                        tail.emplace(entry->last_sent.begin() + offset, entry->last_sent.end());
+                    }
+                }
+
+                if (!tail) {
+                    request.RespondWithProtocolError(GattProtocolError::InvalidOffset());
+                }
+                else {
+                    DataWriter writer;
+                    writer.WriteBytes(*tail);
+                    request.RespondWithValue(writer.DetachBuffer());
                 }
             }
-
-            if (!tail) {
-                request.RespondWithProtocolError(GattProtocolError::InvalidOffset());
-            }
-            else {
-                DataWriter writer;
-                writer.WriteBytes(*tail);
-                request.RespondWithValue(writer.DetachBuffer());
-            }
         }
-        deferral.Complete();
+        catch (...) {
+            // The central is gone; there is nobody left to answer.
+        }
+        CompleteDeferral(deferral);
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnWriteRequested(
@@ -847,27 +866,34 @@ namespace flutter_ble_peripheral {
         GattWriteRequestedEventArgs const& args) {
         auto lifetime = alive_;
         auto ui_thread = ui_thread_;
-        auto uuid = characteristic.Uuid();
-        auto deferral = args.GetDeferral();
-        auto request = co_await args.GetRequestAsync();
-        if (request) {
-            auto reader = DataReader::FromBuffer(request.Value());
-            std::vector<uint8_t> bytes(reader.UnconsumedBufferLength());
-            reader.ReadBytes(bytes);
+        winrt::Windows::Foundation::Deferral deferral{ nullptr };
+        // Same as a read: a throw here would end the process.
+        try {
+            auto uuid = characteristic.Uuid();
+            deferral = args.GetDeferral();
+            auto request = co_await args.GetRequestAsync();
+            if (request) {
+                auto reader = DataReader::FromBuffer(request.Value());
+                std::vector<uint8_t> bytes(reader.UnconsumedBufferLength());
+                reader.ReadBytes(bytes);
 
-            if (request.Option() == GattWriteOption::WriteWithResponse) {
-                request.Respond();
-            }
+                if (request.Option() == GattWriteOption::WriteWithResponse) {
+                    request.Respond();
+                }
 
-            co_await ui_thread;
-            if (lifetime->load() && data_received_sink_ && !bytes.empty()) {
-                data_received_sink_->Success(EncodableValue(EncodableMap{
-                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
-                    { EncodableValue("data"), EncodableValue(bytes) },
-                }));
+                co_await ui_thread;
+                if (lifetime->load() && data_received_sink_ && !bytes.empty()) {
+                    data_received_sink_->Success(EncodableValue(EncodableMap{
+                        { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
+                        { EncodableValue("data"), EncodableValue(bytes) },
+                    }));
+                }
             }
         }
-        deferral.Complete();
+        catch (...) {
+            // The central is gone; there is nobody left to answer.
+        }
+        CompleteDeferral(deferral);
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnSubscribersChanged(
@@ -875,53 +901,59 @@ namespace flutter_ble_peripheral {
         winrt::Windows::Foundation::IInspectable const&) {
         auto lifetime = alive_;
         auto ui_thread = ui_thread_;
-        auto uuid = characteristic.Uuid();
-        auto clients = characteristic.SubscribedClients();
-        bool subscribed = clients.Size() > 0;
+        // Same as a read: a throw here would end the process.
+        try {
+            auto uuid = characteristic.Uuid();
+            auto clients = characteristic.SubscribedClients();
+            bool subscribed = clients.Size() > 0;
 
-        // The MTU is per client; the smallest is what a notification to all of
-        // them has to fit in.
-        int mtu = 0;
-        for (auto const& client : clients) {
-            auto size = static_cast<int>(client.MaxNotificationSize());
-            if (mtu == 0 || size < mtu) mtu = size;
+            // The MTU is per client; the smallest is what a notification to all of
+            // them has to fit in.
+            int mtu = 0;
+            for (auto const& client : clients) {
+                auto size = static_cast<int>(client.MaxNotificationSize());
+                if (mtu == 0 || size < mtu) mtu = size;
+            }
+
+            co_await ui_thread;
+            if (!lifetime->load()) co_return;
+
+            bool changed = false;
+            bool any_subscribed = false;
+            {
+                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                if (auto* entry = FindCharacteristic(uuid)) {
+                    changed = entry->subscribed != subscribed;
+                    entry->subscribed = subscribed;
+                }
+                any_subscribed = AnySubscribed();
+            }
+
+            if (changed) {
+                if (subscription_sink_) {
+                    subscription_sink_->Success(EncodableValue(EncodableMap{
+                        { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
+                        { EncodableValue("subscribed"), EncodableValue(subscribed) },
+                        { EncodableValue("anySubscribed"), EncodableValue(any_subscribed) },
+                    }));
+                }
+                // Windows reports subscribers and never a bare connection, so a
+                // subscription is as close as it gets to one, the way Apple reports it.
+                if (any_subscribed) {
+                    PublishState(PeripheralState::Connected);
+                }
+                else if (IsAdvertising()) {
+                    PublishState(PeripheralState::Advertising);
+                }
+            }
+            // Windows reports the payload size; Dart reports the MTU, which is three
+            // bytes larger for the ATT header, matching what Android sends.
+            if (mtu > 0 && mtu_changed_sink_) {
+                mtu_changed_sink_->Success(EncodableValue(mtu + 3));
+            }
         }
-
-        co_await ui_thread;
-        if (!lifetime->load()) co_return;
-
-        bool changed = false;
-        bool any_subscribed = false;
-        {
-            std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
-            if (auto* entry = FindCharacteristic(uuid)) {
-                changed = entry->subscribed != subscribed;
-                entry->subscribed = subscribed;
-            }
-            any_subscribed = AnySubscribed();
-        }
-
-        if (changed) {
-            if (subscription_sink_) {
-                subscription_sink_->Success(EncodableValue(EncodableMap{
-                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
-                    { EncodableValue("subscribed"), EncodableValue(subscribed) },
-                    { EncodableValue("anySubscribed"), EncodableValue(any_subscribed) },
-                }));
-            }
-            // Windows reports subscribers and never a bare connection, so a
-            // subscription is as close as it gets to one, the way Apple reports it.
-            if (any_subscribed) {
-                PublishState(PeripheralState::Connected);
-            }
-            else if (IsAdvertising()) {
-                PublishState(PeripheralState::Advertising);
-            }
-        }
-        // Windows reports the payload size; Dart reports the MTU, which is three
-        // bytes larger for the ATT header, matching what Android sends.
-        if (mtu > 0 && mtu_changed_sink_) {
-            mtu_changed_sink_->Success(EncodableValue(mtu + 3));
+        catch (...) {
+            // The subscriber list went away with the radio; the next change reports it.
         }
     }
 
@@ -1506,27 +1538,34 @@ namespace flutter_ble_peripheral {
     }
 
     // Whether location access is allowed, read from the consent store Settings
-    // writes it to. The per-user value wins; the machine value is the fallback for
-    // a user who has never been asked.
+    // writes it to. Three switches have to agree: "Location for this device"
+    // (the machine value), "Let apps access your location" (the user value) and
+    // "Let desktop apps access your location" (the user's NonPackaged value),
+    // which is the one that governs an unpackaged app such as a Flutter one.
+    // Any of them set to Deny blocks location.
     bool FlutterBlePeripheralPlugin::HasLocationConsent() const {
         constexpr auto path =
             L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+        constexpr auto non_packaged_path =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location\\NonPackaged";
 
-        for (auto root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
-            HKEY key;
-            if (RegOpenKeyExW(root, path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-                continue;
-            }
+        bool allowed = false;
+        const std::pair<HKEY, const wchar_t*> switches[] = {
+            { HKEY_LOCAL_MACHINE, path },
+            { HKEY_CURRENT_USER, path },
+            { HKEY_CURRENT_USER, non_packaged_path },
+        };
+        for (const auto& [root, subkey] : switches) {
             wchar_t value[16] = {};
             DWORD size = sizeof(value);
-            DWORD type = 0;
-            auto read = RegQueryValueExW(key, L"Value", nullptr, &type, (LPBYTE)value, &size);
-            RegCloseKey(key);
-            if (read == ERROR_SUCCESS && type == REG_SZ) {
-                return _wcsicmp(value, L"Allow") == 0;
+            if (RegGetValueW(root, subkey, L"Value", RRF_RT_REG_SZ, nullptr, value, &size) !=
+                ERROR_SUCCESS) {
+                continue;
             }
+            if (_wcsicmp(value, L"Deny") == 0) return false;
+            if (_wcsicmp(value, L"Allow") == 0) allowed = true;
         }
-        return false;
+        return allowed;
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::RequestLocationPermissionAsync(
