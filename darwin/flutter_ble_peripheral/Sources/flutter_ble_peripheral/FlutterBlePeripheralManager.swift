@@ -547,7 +547,9 @@ class FlutterBlePeripheralManager: NSObject {
      */
     static func parseServiceUuid(_ value: String) -> CBUUID? {
         let hex = value.replacingOccurrences(of: "-", with: "")
-        guard hex.allSatisfy(\.isHexDigit) else { return nil }
+        // ASCII only: isHexDigit also accepts fullwidth digits such as "１８０Ｄ",
+        // which CBUUID cannot parse.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         switch hex.count {
         case 4, 8:
             return CBUUID(string: hex)
