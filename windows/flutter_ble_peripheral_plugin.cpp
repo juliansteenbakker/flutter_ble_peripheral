@@ -1033,8 +1033,11 @@ namespace flutter_ble_peripheral {
                 if (any_subscribed) {
                     PublishState(PeripheralState::Connected);
                 }
-                else if (IsAdvertising()) {
-                    PublishState(PeripheralState::Advertising);
+                else {
+                    // The advertisement may have timed out while a central was
+                    // subscribed, and then nothing is on air any more.
+                    PublishState(IsAdvertising() ? PeripheralState::Advertising
+                                                 : PeripheralState::Idle);
                 }
             }
             // Windows reports the payload size; Dart reports the MTU, which is three
@@ -1505,7 +1508,14 @@ namespace flutter_ble_peripheral {
             if (!*alive) co_return;
             // A publisher that was replaced can still have a status in flight.
             if (sender != bluetoothLEPublisher) co_return;
-            PublishState(peripheralState);
+            // The advertisement ending, at its timeout for one, leaves a
+            // subscribed central connected to the service.
+            bool keep_connected = false;
+            if (peripheralState == PeripheralState::Idle) {
+                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                keep_connected = AnySubscribed();
+            }
+            if (!keep_connected) PublishState(peripheralState);
 
             if (status == BluetoothLEAdvertisementPublisherStatus::Started) {
                 AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
@@ -1705,7 +1715,13 @@ namespace flutter_ble_peripheral {
             if (gatt_provider_ && gatt_advertising_) {
                 gatt_provider_.StopAdvertising();
                 gatt_advertising_ = false;
-                if (!advertisement_has_payload_) {
+                bool any_subscribed = false;
+                {
+                    std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                    any_subscribed = AnySubscribed();
+                }
+                // A central still subscribed stays connected to the service.
+                if (!advertisement_has_payload_ && !any_subscribed) {
                     PublishState(PeripheralState::Idle);
                 }
             }
