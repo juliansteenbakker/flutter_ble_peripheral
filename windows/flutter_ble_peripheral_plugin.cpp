@@ -213,7 +213,15 @@ namespace flutter_ble_peripheral {
             radio_looked_up_ = true;
             auto waiting = std::move(waiting_on_radio_);
             waiting_on_radio_.clear();
-            for (auto& work : waiting) work();
+            // One that throws must not leave the calls queued behind it
+            // unanswered.
+            for (auto& work : waiting) {
+                try {
+                    work();
+                }
+                catch (...) {
+                }
+            }
         }
         catch (...) {
             // An exception leaving here would take the process with it, and there
@@ -1090,8 +1098,14 @@ namespace flutter_ble_peripheral {
         }
         else if (method_call.method_name().compare("isSupported") == 0) {
             WhenRadioReady([this, shared = std::shared_ptr(std::move(result))]() {
-                bool supported = bluetoothRadio != nullptr &&
-                    bluetoothRadio.State() != RadioState::Disabled;
+                bool supported = false;
+                try {
+                    supported = bluetoothRadio != nullptr &&
+                        bluetoothRadio.State() != RadioState::Disabled;
+                }
+                catch (...) {
+                    // The radio went away between finding it and reading it.
+                }
                 shared->Success(supported);
             });
             return;
@@ -1186,7 +1200,14 @@ namespace flutter_ble_peripheral {
                     return;
                 }
 
-                if (entry->characteristic.SubscribedClients().Size() == 0) {
+                bool subscribed = false;
+                try {
+                    subscribed = entry->characteristic.SubscribedClients().Size() > 0;
+                }
+                catch (...) {
+                    // Gone with the radio; reported as nobody listening.
+                }
+                if (!subscribed) {
                     result->Error(
                         "SEND_FAILED",
                         "No central is subscribed to that characteristic");
