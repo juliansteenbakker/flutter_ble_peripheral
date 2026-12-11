@@ -173,8 +173,8 @@ namespace flutter_ble_peripheral {
     winrt::fire_and_forget FlutterBlePeripheralPlugin::InitializeAsync() {
         auto alive = alive_;
         auto ui_thread = ui_thread_;
-        // Found into a local: the plugin may be gone by the time the lookup
-        // comes back, so nothing is stored on it until the flag says it is not.
+        // Found into a local and only stored on the UI thread, since a lookup
+        // run again later races the method handler reading the radio.
         Radio found{ nullptr };
         try {
             auto bluetoothAdapter = co_await BluetoothAdapter::GetDefaultAsync();
@@ -202,8 +202,8 @@ namespace flutter_ble_peripheral {
         try {
             co_await ui_thread;
             if (!*alive) co_return;
-            bluetoothRadio = found;
-            if (bluetoothRadio) {
+            if (found && !bluetoothRadio) {
+                bluetoothRadio = found;
                 radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
             }
             if (!StartPendingAdvertisement()) {
@@ -213,7 +213,15 @@ namespace flutter_ble_peripheral {
             radio_looked_up_ = true;
             auto waiting = std::move(waiting_on_radio_);
             waiting_on_radio_.clear();
-            for (auto& work : waiting) work();
+            // One that throws must not leave the calls queued behind it
+            // unanswered.
+            for (auto& work : waiting) {
+                try {
+                    work();
+                }
+                catch (...) {
+                }
+            }
         }
         catch (...) {
             // An exception leaving here would take the process with it, and there
@@ -221,7 +229,18 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    void FlutterBlePeripheralPlugin::LookUpMissingRadio() {
+        // An adapter that turns up after launch, a dongle plugged in later or a
+        // driver slow at boot, is only found by looking again. The Radio object
+        // itself survives Bluetooth being turned off and on.
+        if (radio_looked_up_ && !bluetoothRadio) {
+            radio_looked_up_ = false;
+            InitializeAsync();
+        }
+    }
+
     void FlutterBlePeripheralPlugin::WhenRadioReady(std::function<void()> work) {
+        LookUpMissingRadio();
         if (radio_looked_up_) {
             work();
             return;
@@ -1100,8 +1119,14 @@ namespace flutter_ble_peripheral {
         }
         else if (method_call.method_name().compare("isSupported") == 0) {
             WhenRadioReady([this, shared = std::shared_ptr(std::move(result))]() {
-                bool supported = bluetoothRadio != nullptr &&
-                    bluetoothRadio.State() != RadioState::Disabled;
+                bool supported = false;
+                try {
+                    supported = bluetoothRadio != nullptr &&
+                        bluetoothRadio.State() != RadioState::Disabled;
+                }
+                catch (...) {
+                    // The radio went away between finding it and reading it.
+                }
                 shared->Success(supported);
             });
             return;
@@ -1196,7 +1221,14 @@ namespace flutter_ble_peripheral {
                     return;
                 }
 
-                if (entry->characteristic.SubscribedClients().Size() == 0) {
+                bool subscribed = false;
+                try {
+                    subscribed = entry->characteristic.SubscribedClients().Size() > 0;
+                }
+                catch (...) {
+                    // Gone with the radio; reported as nobody listening.
+                }
+                if (!subscribed) {
                     result->Error(
                         "SEND_FAILED",
                         "No central is subscribed to that characteristic");
