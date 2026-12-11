@@ -703,12 +703,14 @@ namespace flutter_ble_peripheral {
 
         StopGattServer();
         auto token = ++gatt_token_;
+        auto build = std::make_shared<GattBuild>();
+        gatt_build_ = build;
 
         // Windows has never been seen to leave the build hanging, but nothing
         // promises it, so whichever of the build and the timeout ends first
         // answers, the way Android and Apple bound their starts.
         auto settled = std::make_shared<bool>(false);
-        TimeOutGattBuild(token, settled, result);
+        TimeOutGattBuild(token, settled, build, result);
 
         bool served = false;
         try {
@@ -730,24 +732,17 @@ namespace flutter_ble_peripheral {
         }
         if (!lifetime->load() || *settled) co_return;
         *settled = true;
+        if (gatt_build_ == build) gatt_build_.reset();
 
         // There is no result to answer when the radio came up on its own and the
         // held advertisement is being issued rather than a start() waiting on it.
         auto* answer = (result && *result) ? result->get() : nullptr;
 
-        // A stop or a newer start arrived while this one was still building. What
-        // it left behind is not this call's to undo, so only the answer is left.
+        // A stop, a newer start or the radio going off arrived while this one was
+        // still building. What it left behind is not this call's to undo, so only
+        // the answer is left.
         if (token != gatt_token_) {
-            if (answer) {
-                if (gatt_request_) {
-                    // A newer start took over and answers its own caller.
-                    answer->Success(static_cast<int>(BluetoothPeripheralState::Ready));
-                }
-                else {
-                    answer->Error(
-                        "start_cancelled", "Stopped before the GATT service came up");
-                }
-            }
+            if (answer) AnswerInterruptedBuild(*answer, *build);
             co_return;
         }
 
@@ -777,7 +772,7 @@ namespace flutter_ble_peripheral {
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutGattBuild(
-        uint32_t token, std::shared_ptr<bool> settled,
+        uint32_t token, std::shared_ptr<bool> settled, std::shared_ptr<GattBuild> build,
         std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
         auto alive = alive_;
         auto ui_thread = ui_thread_;
@@ -786,19 +781,12 @@ namespace flutter_ble_peripheral {
             co_await ui_thread;
             if (!*alive || *settled) co_return;
             *settled = true;
+            if (gatt_build_ == build) gatt_build_.reset();
 
             auto* answer = (result && *result) ? result->get() : nullptr;
             if (token != gatt_token_) {
-                // Replaced while building, the same as the build would answer it.
-                if (answer) {
-                    if (gatt_request_) {
-                        answer->Success(static_cast<int>(BluetoothPeripheralState::Ready));
-                    }
-                    else {
-                        answer->Error(
-                            "start_cancelled", "Stopped before the GATT service came up");
-                    }
-                }
+                // Interrupted while building, the same as the build would answer it.
+                if (answer) AnswerInterruptedBuild(*answer, *build);
                 co_return;
             }
 
@@ -813,6 +801,20 @@ namespace flutter_ble_peripheral {
         }
         catch (...) {
             // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::AnswerInterruptedBuild(
+        flutter::MethodResult<EncodableValue>& answer, const GattBuild& build) {
+        if (build.superseded) {
+            answer.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+        }
+        else if (build.held) {
+            // Held back like a start made while the radio was off.
+            answer.Success(static_cast<int>(BluetoothPeripheralState::TurnedOff));
+        }
+        else {
+            answer.Error("start_cancelled", "Stopped before the GATT service came up");
         }
     }
 
@@ -1136,6 +1138,10 @@ namespace flutter_ble_peripheral {
             ApplyAdvertisement(advertisement, *arguments);
             advertisement_has_payload_ = advertisement.HasPayload();
             gatt_request_ = std::move(request);
+            if (gatt_build_) {
+                gatt_build_->superseded = true;
+                gatt_build_.reset();
+            }
 
             // Nothing can be served while the radio is down; the service comes
             // up with the held advertisement once it is back.
@@ -1173,6 +1179,7 @@ namespace flutter_ble_peripheral {
             advertisement_pending_ = false;
             advertisement_token_++;
             gatt_request_.reset();
+            gatt_build_.reset();
             if (bluetoothLEPublisher) {
                 bluetoothLEPublisher.Advertisement().ManufacturerData().Clear();
                 bluetoothLEPublisher.Advertisement().ServiceUuids().Clear();
@@ -1871,10 +1878,19 @@ namespace flutter_ble_peripheral {
             co_await ui_thread;
             if (!*alive) co_return;
 
-            // A radio going down takes the service advertisement with it, which
-            // the provider does not report.
+            // A radio going down takes the service and its centrals with it,
+            // which the provider does not report, so the service is dropped here
+            // the way Android and Apple drop theirs. A start held back while the
+            // radio is off keeps its request and builds it again.
             if (radioState != RadioState::On) {
-                gatt_advertising_ = false;
+                // A service still being built goes down with the radio too, and
+                // is built again with the held advertisement once it is back.
+                if (gatt_build_ && gatt_request_) {
+                    gatt_build_->held = true;
+                    gatt_build_.reset();
+                    advertisement_pending_ = true;
+                }
+                StopGattServer();
             }
 
             if (!StartPendingAdvertisement()) {
