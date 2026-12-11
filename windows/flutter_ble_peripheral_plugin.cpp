@@ -987,6 +987,9 @@ namespace flutter_ble_peripheral {
     void FlutterBlePeripheralPlugin::HandleStart(
         const EncodableValue& call_arguments,
         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        // Whether this call took down an advertisement that was on air, so a
+        // start that then fails can say nothing is any more.
+        bool replaced = false;
         try {
             const auto* arguments = std::get_if<EncodableMap>(&call_arguments);
             if (!arguments) {
@@ -1049,6 +1052,20 @@ namespace flutter_ble_peripheral {
 
             auto advertisement = ParseAdvertisement(*arguments, request.has_value());
 
+            // The payload of a publisher that is on air cannot be swapped out
+            // under it, so a running one is stopped and replaced. Its handler
+            // goes first, or its Stopped would report over the new one.
+            if (bluetoothLEPublisher) {
+                auto status = bluetoothLEPublisher.Status();
+                if (status == BluetoothLEAdvertisementPublisherStatus::Started ||
+                    status == BluetoothLEAdvertisementPublisherStatus::Waiting) {
+                    bluetoothLEPublisher.StatusChanged(bluetoothLEPublisherStatusChangedToken);
+                    bluetoothLEPublisher.Stop();
+                    bluetoothLEPublisher = nullptr;
+                    bluetoothLEPublisherStatusChangedToken = {};
+                    replaced = true;
+                }
+            }
             if (!bluetoothLEPublisher) {
                 bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
                 bluetoothLEPublisherStatusChangedToken = bluetoothLEPublisher.StatusChanged(
@@ -1076,6 +1093,7 @@ namespace flutter_ble_peripheral {
         }
         catch (...) {
             gatt_request_.reset();
+            if (replaced && !gatt_advertising_) PublishState(PeripheralState::Idle);
             result->Error("start_failed", "Failed to start advertising");
         }
     }
