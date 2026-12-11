@@ -22,7 +22,6 @@ import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
 import java.io.ByteArrayOutputStream
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Bridges the GATT server between Android and Flutter.
@@ -74,8 +73,11 @@ class GattServerCallback(
      */
     private val preparedWrites = mutableMapOf<Pair<String, UUID>, ByteArrayOutputStream>()
 
-    /** The MTU each central negotiated, keyed by device address. */
-    private val mtus = ConcurrentHashMap<String, Int>()
+    /**
+     * The MTU of each central whose connection this server saw, keyed by device
+     * address. Only touched on the main thread, where `sendData` reads it.
+     */
+    private val mtus = mutableMapOf<String, Int>()
 
     /** Sends a response to a central. Set by the manager that owns the server. */
     var sendResponse: (device: BluetoothDevice?, requestId: Int, status: Int, offset: Int, value: ByteArray?) -> Unit =
@@ -113,6 +115,8 @@ class GattServerCallback(
             BluetoothProfile.STATE_CONNECTED -> {
                 Log.i(tag, "Device connected: ${device.address}")
                 connectedDevices.add(device)
+                val address = device.address
+                onMain { mtus.getOrPut(address) { DEFAULT_MTU } }
                 peripheralStateChangedHandler.publish(PeripheralState.connected)
             }
             BluetoothProfile.STATE_DISCONNECTED -> {
@@ -131,7 +135,8 @@ class GattServerCallback(
                 }
                 preparedWrites.keys.filter { it.first == device.address }
                         .forEach { preparedWrites.remove(it) }
-                mtus.remove(device.address)
+                val address = device.address
+                onMain { mtus.remove(address) }
                 if (connectedDevices.isEmpty()) {
                     peripheralStateChangedHandler.publish(PeripheralState.advertising)
                 }
@@ -294,7 +299,8 @@ class GattServerCallback(
     override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
         super.onMtuChanged(device, mtu)
         Log.i(tag, "MTU changed to $mtu for device ${device?.address}")
-        device?.let { mtus[it.address] = mtu }
+        val address = device?.address
+        if (address != null) onMain { mtus[address] = mtu }
 
         Handler(Looper.getMainLooper()).post {
             mtuChangedHandler?.publish(mtu)
@@ -351,8 +357,16 @@ class GattServerCallback(
     fun getSubscribedDevices(): Set<BluetoothDevice> =
             subscribedDevices.values.flatten().toSet()
 
-    /** The ATT MTU of the link to [device]. */
-    fun getMtu(device: BluetoothDevice): Int = mtus[device.address] ?: DEFAULT_MTU
+    /**
+     * The ATT MTU of the link to [device], or null for a link that was already up
+     * before this server opened, whose MTU exchange it never saw.
+     */
+    fun getMtu(device: BluetoothDevice): Int? = mtus[device.address]
+
+    /** Runs [block] on the main thread, straight away if already there. */
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else Handler(Looper.getMainLooper()).post(block)
+    }
 
     fun hasSubscribedDevices(): Boolean =
             subscribedDevices.values.any { it.isNotEmpty() }

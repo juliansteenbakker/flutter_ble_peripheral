@@ -392,8 +392,10 @@ class FlutterBlePeripheralManager(
 
         // A notification carries at most the MTU minus its three byte header,
         // and never more than an attribute's 512 bytes. Android would cut a
-        // longer one short, or from API 33 refuse it.
-        val limit = minOf(devices.minOf { callback.getMtu(it) } - 3, 512)
+        // longer one short, or from API 33 refuse it. A central whose MTU is
+        // unknown is not held to the default, which may be wrong for it.
+        val smallestMtu = devices.mapNotNull { callback.getMtu(it) }.minOrNull()
+        val limit = if (smallestMtu == null) 512 else minOf(smallestMtu - 3, 512)
         if (data.size > limit) {
             Log.w(TAG, "Cannot send data: ${data.size} bytes is more than the $limit a subscribed central takes")
             return SendResult.TooLarge
