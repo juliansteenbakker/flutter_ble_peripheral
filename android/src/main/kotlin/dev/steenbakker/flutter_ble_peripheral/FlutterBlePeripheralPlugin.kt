@@ -230,11 +230,10 @@ class FlutterBlePeripheralPlugin :
         // Without an activity nothing can be asked of the user, but advertising
         // and the GATT server do not need one, so a service whose permissions are
         // already granted starts rather than being turned away.
-        val activity = activityBinding?.activity
-        if (activity == null) {
+        if (activityBinding == null) {
             manager.ensureBluetoothReady(context!!, onReady, onError)
         } else {
-            manager.ensureBluetoothReady(activity, onReady, onError)
+            manager.ensureBluetoothReady({ activityBinding?.activity }, onReady, onError)
         }
     }
 

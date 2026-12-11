@@ -716,8 +716,12 @@ class FlutterBlePeripheralManager(
         onReady()
     }
 
+    /**
+     * The activity is looked up again once the permission dialog answers, since a
+     * configuration change while it was open replaces the one the request began on.
+     */
     fun ensureBluetoothReady(
-        activity: Activity,
+        currentActivity: () -> Activity?,
         onReady: () -> Unit,
         onError: (PeripheralBluetoothState) -> Unit
     ) {
@@ -726,36 +730,37 @@ class FlutterBlePeripheralManager(
             return
         }
 
-        val permissionState = requestPermission(activity) { permState ->
-            if (permState == PeripheralBluetoothState.Granted) {
-                if (!isBluetoothEnabled()) {
-                    enableBluetooth(activity) { bluetoothEnabled ->
-                        if (bluetoothEnabled) {
-                            onReady()
-                        } else {
-                            onError(PeripheralBluetoothState.TurnedOff)
-                        }
-                    }
-                } else {
-                    onReady()
-                }
-            } else {
-                onError(permState)
-            }
-        }
-
-        if (permissionState == PeripheralBluetoothState.Granted) {
-            if (!isBluetoothEnabled()) {
-                enableBluetooth(activity) { bluetoothEnabled ->
+        val enableThenReady = {
+            val activity = currentActivity()
+            when {
+                isBluetoothEnabled() -> onReady()
+                activity == null -> onError(PeripheralBluetoothState.TurnedOff)
+                else -> enableBluetooth(activity) { bluetoothEnabled ->
                     if (bluetoothEnabled) {
                         onReady()
                     } else {
                         onError(PeripheralBluetoothState.TurnedOff)
                     }
                 }
-            } else {
-                onReady()
             }
+        }
+
+        val activity = currentActivity()
+        if (activity == null) {
+            onError(PeripheralBluetoothState.Denied)
+            return
+        }
+
+        val permissionState = requestPermission(activity) { permState ->
+            if (permState == PeripheralBluetoothState.Granted) {
+                enableThenReady()
+            } else {
+                onError(permState)
+            }
+        }
+
+        if (permissionState == PeripheralBluetoothState.Granted) {
+            enableThenReady()
         }
     }
 
