@@ -348,6 +348,13 @@ class FlutterBlePeripheralManager(
                 lastSentValues[uuid]
             }
             created.onNotificationSent = { device -> onNotificationSent(device) }
+            // An acknowledgement for a link that dropped may never come, and
+            // a central that reconnects should not get what was meant for the
+            // previous link.
+            created.onDisconnected = { device ->
+                notifyQueues.remove(device.address)
+                notifyInFlight.remove(device.address)
+            }
             created.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
                 subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
             }
@@ -494,14 +501,19 @@ class FlutterBlePeripheralManager(
         return SendResult.Sent
     }
 
-    /** Sends the next queued payload to [device], if it is not already busy. */
-    private fun drainNotifyQueue(device: BluetoothDevice) {
+    /**
+     * Sends the next queued payload to [device], if it is not already busy.
+     *
+     * A payload the stack rejects gets no acknowledgement, so the one after it
+     * is tried straight away rather than waiting for the next [sendData].
+     */
+    private tailrec fun drainNotifyQueue(device: BluetoothDevice) {
         val server = mBluetoothGattServer ?: return
         if (notifyInFlight.contains(device.address)) return
 
         val queue = notifyQueues[device.address] ?: return
         val (uuid, next) = queue.removeFirstOrNull() ?: return
-        val characteristic = servedCharacteristics[uuid] ?: return
+        val characteristic = servedCharacteristics[uuid] ?: return drainNotifyQueue(device)
 
         notifyInFlight.add(device.address)
         try {
@@ -522,6 +534,7 @@ class FlutterBlePeripheralManager(
             Log.e(TAG, "Error sending data: ${e.message}")
             notifyInFlight.remove(device.address)
         }
+        if (!notifyInFlight.contains(device.address)) drainNotifyQueue(device)
     }
 
     /** Called once a central has acknowledged a notification. */
@@ -535,6 +548,7 @@ class FlutterBlePeripheralManager(
      */
     fun closeGattServer() {
         try {
+            gattServerCallback?.retire()
             // Closing drops every central without a callback, so their
             // subscriptions are reported as ended here.
             gattServerCallback?.clearSubscriptions()
