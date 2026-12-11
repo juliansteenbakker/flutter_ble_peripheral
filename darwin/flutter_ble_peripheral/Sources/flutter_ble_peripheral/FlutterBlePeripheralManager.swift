@@ -7,6 +7,11 @@
 
 import Foundation
 import CoreBluetooth
+#if os(iOS)
+import Flutter
+#else
+import FlutterMacOS
+#endif
 
 /**
  The `FlutterBlePeripheralManager` class manages BLE peripheral functionality
@@ -64,6 +69,10 @@ class FlutterBlePeripheralManager: NSObject {
     /// The characteristics being served, by uuid.
     var servedCharacteristics: [CBUUID: CBMutableCharacteristic] = [:]
 
+    /// Whether the served service came back from a background relaunch rather
+    /// than from this process.
+    var servedFromRestore = false
+
     /// The uuids `sendData` can deliver on.
     var notifyingUuids: Set<CBUUID> = []
 
@@ -77,6 +86,45 @@ class FlutterBlePeripheralManager: NSObject {
     /// Bluetooth drops an advertisement issued in any other state, so it is kept
     /// here and issued from `peripheralManagerDidUpdateState` once the radio is up.
     private var pendingAdvertisement: [String: Any]?
+
+    // MARK: - Start Result
+
+    /// How long a start waits for Core Bluetooth to report the advertisement,
+    /// the same as on Android.
+    private static let startTimeout: TimeInterval = 3
+
+    /// Whether a `startAdvertising` call is still waiting on
+    /// `peripheralManagerDidStartAdvertising`.
+    ///
+    /// That callback does not say which call it answers, so only one is ever in
+    /// flight; a start that arrives meanwhile is queued behind it.
+    private var startInFlight = false
+
+    /// The caller of the start in flight, or nil once nobody waits on it.
+    private var waitingStart: FlutterResult?
+
+    /// Set when a stop or a newer start made the outcome of the start in flight
+    /// irrelevant, so its callback is only used to move on.
+    private var inFlightSuperseded = false
+
+    /// What the start in flight advertises, kept to queue it again if the radio
+    /// goes down before it is answered.
+    private var inFlightRequest: (advertisementData: [String: Any], gattService: GattServiceRequest?)?
+
+    /// The start waiting for the one in flight to be answered.
+    private var queuedStart: (advertisementData: [String: Any], gattService: GattServiceRequest?, result: FlutterResult?)?
+
+    /// Tells the timeout of the start in flight apart from one left over from an
+    /// earlier start.
+    private var startToken = 0
+
+    /// Starts that timed out but whose `peripheralManagerDidStartAdvertising` may
+    /// still come. Callbacks arrive in order, so these are skipped before the one
+    /// of the start in flight.
+    private var lateStartCallbacks = 0
+
+    /// Tells the expiry of the late callbacks apart from one of an earlier timeout.
+    private var lateStartToken = 0
 
     // MARK: - Connection Tracking
 
@@ -139,7 +187,7 @@ class FlutterBlePeripheralManager: NSObject {
      and the payload is dropped; the queue is drained again from
      `peripheralManagerIsReadyToUpdateSubscribers`.
      */
-    private var notifyQueues: [CBUUID: [Data]] = [:]
+    var notifyQueues: [CBUUID: [Data]] = [:]
 
     /// The last payload `sendData` was given per characteristic, returned to a
     /// central that reads that one.
@@ -201,7 +249,8 @@ class FlutterBlePeripheralManager: NSObject {
      */
     func startWithAdvertisementData(
         advertisementData: [String: Any],
-        gattService: GattServiceRequest? = nil
+        gattService: GattServiceRequest? = nil,
+        result: @escaping FlutterResult
     ) {
         print("[flutter_ble_peripheral] Starting advertising with custom data: \(advertisementData)")
 
@@ -210,11 +259,50 @@ class FlutterBlePeripheralManager: NSObject {
             pendingAdvertisement = advertisementData
             pendingGattService = gattService
             print("[flutter_ble_peripheral] Peripheral manager not powered on yet, advertisement queued")
+            result(bluetoothState.rawValue)
             return
         }
 
         pendingAdvertisement = nil
         pendingGattService = nil
+
+        requestStart(advertisementData, gattService: gattService, result: result)
+    }
+
+    /// Issues a start, or queues it behind the one in flight.
+    private func requestStart(
+        _ advertisementData: [String: Any],
+        gattService: GattServiceRequest?,
+        result: FlutterResult?
+    ) {
+        guard !startInFlight else {
+            // This start replaces the ones still waiting, which answer their own
+            // callers, and goes out once the one in flight has been answered.
+            supersedeStarts(with: PeripheralBluetoothState.Ready.rawValue)
+            queuedStart = (advertisementData, gattService, result)
+            return
+        }
+
+        issueStart(advertisementData, gattService: gattService, result: result)
+    }
+
+    /// Starts advertising and waits for Core Bluetooth to report it, answering
+    /// [result] with the outcome.
+    private func issueStart(
+        _ advertisementData: [String: Any],
+        gattService: GattServiceRequest?,
+        result: FlutterResult?
+    ) {
+        startInFlight = true
+        inFlightSuperseded = false
+        inFlightRequest = (advertisementData, gattService)
+        waitingStart = result
+        startToken += 1
+        let token = startToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            guard let self = self, self.startInFlight, self.startToken == token else { return }
+            self.timeOutStartInFlight()
+        }
 
         // Core Bluetooth answers a second startAdvertising with "advertising is
         // already started" and keeps what it has, rather than replacing it, so it is
@@ -230,6 +318,124 @@ class FlutterBlePeripheralManager: NSObject {
         }
     }
 
+    private func timeOutStartInFlight() {
+        startInFlight = false
+        inFlightRequest = nil
+
+        // Its callback may still come, and must not be taken for the next start's.
+        // It is forgotten after a while, so one that never comes cannot make every
+        // later start time out.
+        lateStartCallbacks += 1
+        lateStartToken += 1
+        let lateToken = lateStartToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            guard let self = self, self.lateStartToken == lateToken else { return }
+            self.lateStartCallbacks = 0
+        }
+
+        // Stopped, so an advertisement reported after this does not run unseen.
+        peripheralManager.stopAdvertising()
+        if !anySubscribed {
+            stateChangedHandler.publishPeripheralState(state: .idle)
+        }
+        answerWaitingStart(FlutterError(
+            code: "ADVERTISE_TIMEOUT",
+            message: "Core Bluetooth did not report the advertisement started "
+                + "within \(Int(Self.startTimeout * 1000)) ms",
+            details: nil
+        ))
+        issueQueuedStart()
+    }
+
+    /**
+     Takes the outcome of the start in flight, reported by
+     `peripheralManagerDidStartAdvertising`.
+
+     Returns false when that outcome is not to be reported: a stop or a newer
+     start came in meanwhile, or the start already timed out.
+     */
+    func finishStartInFlight(started: Bool) -> Bool {
+        if lateStartCallbacks > 0 {
+            lateStartCallbacks -= 1
+            // Late, for a start that timed out; the one in flight is still to come.
+            if startInFlight { return false }
+        }
+        guard startInFlight else {
+            // Late, after the timeout already stopped it and answered the caller.
+            if started { peripheralManager.stopAdvertising() }
+            return false
+        }
+        startInFlight = false
+        inFlightRequest = nil
+        startToken += 1
+
+        guard !inFlightSuperseded else {
+            inFlightSuperseded = false
+            if queuedStart != nil {
+                issueQueuedStart()
+            } else if started {
+                // Stopped while it was in flight.
+                peripheralManager.stopAdvertising()
+            }
+            return false
+        }
+        return true
+    }
+
+    /// Answers the caller of the start in flight, if one still waits.
+    func answerWaitingStart(_ answer: Any?) {
+        guard let result = waitingStart else { return }
+        waitingStart = nil
+        result(answer)
+    }
+
+    /// Ends every start that is still waiting with [answer], so that a stop or a
+    /// newer start is what counts.
+    func supersedeStarts(with answer: Any?) {
+        answerWaitingStart(answer)
+        if startInFlight { inFlightSuperseded = true }
+        if let queued = queuedStart {
+            queuedStart = nil
+            queued.result?(answer)
+        }
+    }
+
+    /**
+     Ends the starts still waiting once the radio has left `.poweredOn`.
+
+     Core Bluetooth will not report them any more. They are answered with the
+     Bluetooth state, as a start made while the radio is down is, and the newest
+     is queued to go out once it is back.
+     */
+    func abandonStartsWithoutRadio() {
+        let newest = queuedStart.map { (advertisementData: $0.advertisementData, gattService: $0.gattService) }
+            ?? (inFlightSuperseded ? nil : inFlightRequest)
+        let answer = bluetoothState.rawValue
+
+        startInFlight = false
+        inFlightSuperseded = false
+        inFlightRequest = nil
+        startToken += 1
+        lateStartCallbacks = 0
+        lateStartToken += 1
+
+        answerWaitingStart(answer)
+        if let queued = queuedStart {
+            queuedStart = nil
+            queued.result?(answer)
+        }
+        if let newest = newest {
+            pendingAdvertisement = newest.advertisementData
+            pendingGattService = newest.gattService
+        }
+    }
+
+    private func issueQueuedStart() {
+        guard let queued = queuedStart else { return }
+        queuedStart = nil
+        issueStart(queued.advertisementData, gattService: queued.gattService, result: queued.result)
+    }
+
     // MARK: - GATT Service Management
 
     /**
@@ -241,10 +447,18 @@ class FlutterBlePeripheralManager: NSObject {
         let serviceUuid = request.serviceUuid
 
         // A restored service is already being served, and adding the same layout a
-        // second time fails, so it is left alone. A different layout replaces it.
+        // second time fails, so it is left alone. A different layout replaces it,
+        // and so does the same uuids with other properties.
         if let existing = currentService {
             let sameLayout = serviceUuid == existing.uuid
                 && Set(request.characteristics.map(\.uuid)) == Set(servedCharacteristics.keys)
+                && request.characteristics.allSatisfy { wanted in
+                    guard let served = servedCharacteristics[wanted.uuid] else { return false }
+                    // Core Bluetooth is not documented to give permissions back on a
+                    // restore, so a restored service is not replaced over them.
+                    return served.properties == wanted.coreProperties
+                        && (servedFromRestore || served.permissions == wanted.corePermissions)
+                }
             if sameLayout {
                 print("[flutter_ble_peripheral] GATT service \(serviceUuid) is already served")
                 return
@@ -252,9 +466,8 @@ class FlutterBlePeripheralManager: NSObject {
             peripheralManager.remove(existing)
         }
 
-        servedCharacteristics = [:]
-        notifyingUuids = []
-        writableUuids = []
+        // The old service's subscribers and queued payloads do not carry over.
+        clearServedState()
 
         var characteristics: [CBMutableCharacteristic] = []
         for wanted in request.characteristics {
@@ -318,6 +531,16 @@ class FlutterBlePeripheralManager: NSObject {
             return .notSubscribed
         }
 
+        // Core Bluetooth cuts a payload down to what a central takes in one
+        // notification without saying so, so a longer one is refused here.
+        if let maximum = servedCharacteristics[uuid]?.subscribedCentrals?
+            .map(\.maximumUpdateValueLength).min(),
+           data.count > maximum {
+            print("[flutter_ble_peripheral] Cannot send data: \(data.count) bytes, "
+                  + "a subscribed central takes at most \(maximum)")
+            return .tooLarge(maximum: maximum)
+        }
+
         lastSentValues[uuid] = data
         notifyQueues[uuid, default: []].append(data)
         drainNotifyQueue(for: uuid)
@@ -361,10 +584,14 @@ class FlutterBlePeripheralManager: NSObject {
         }
     }
 
-    /// The value a central gets when it reads [uuid], or nil when nothing has
-    /// been sent on that characteristic.
+    /// The value a central gets when it reads [uuid], or nil when that
+    /// characteristic is not readable. One that nothing has been sent on yet
+    /// reads as empty.
     func readValue(for uuid: CBUUID) -> Data? {
-        lastSentValues[uuid]
+        guard servedCharacteristics[uuid]?.permissions.contains(.readable) == true else {
+            return nil
+        }
+        return lastSentValues[uuid] ?? Data()
     }
 
     // MARK: - Lifecycle Management
@@ -377,23 +604,59 @@ class FlutterBlePeripheralManager: NSObject {
     func stop() {
         // Drop anything queued, so a pending advertisement cannot start after stop.
         pendingAdvertisement = nil
+        pendingGattService = nil
         peripheralManager.stopAdvertising()
 
         if let service = currentService {
             peripheralManager.remove(service)
         }
 
+        clearServedState()
+
+        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+    }
+
+    /**
+     Forgets the service and its centrals once Core Bluetooth has dropped them.
+
+     When the radio leaves `.poweredOn`, Core Bluetooth stops advertising and
+     clears every service it was serving, and restores neither. Kept here, the
+     old service would make the next start skip adding it back, since it looks
+     like it is still served. A queued advertisement is kept, as it is meant for
+     when the radio comes back.
+     */
+    func resetAfterPowerLoss() {
+        clearServedState()
+        print("[flutter_ble_peripheral] Bluetooth went down, cleared the served service")
+    }
+
+    /**
+     Forgets the served service and its centrals.
+
+     Dart is told each subscription has ended here, since an unsubscribe Core
+     Bluetooth reports afterwards is for a characteristic no longer served,
+     and is ignored.
+     */
+    func clearServedState() {
+        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
+
         currentService = nil
+        servedFromRestore = false
         servedCharacteristics.removeAll()
         notifyingUuids.removeAll()
         writableUuids.removeAll()
         subscriptions.removeAll()
         connectedCentrals.removeAll()
-        pendingGattService = nil
         notifyQueues.removeAll()
         lastSentValues.removeAll()
 
-        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+        for uuid in wasSubscribed {
+            subscriptionChangedHandler?.publish(
+                characteristicUuid: uuid,
+                subscribed: false,
+                anySubscribed: false
+            )
+        }
     }
 
     /**
@@ -515,7 +778,9 @@ class FlutterBlePeripheralManager: NSObject {
      */
     static func parseServiceUuid(_ value: String) -> CBUUID? {
         let hex = value.replacingOccurrences(of: "-", with: "")
-        guard hex.allSatisfy(\.isHexDigit) else { return nil }
+        // ASCII only: isHexDigit also accepts fullwidth digits such as "１８０Ｄ",
+        // which CBUUID cannot parse.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         switch hex.count {
         case 4, 8:
             return CBUUID(string: hex)
@@ -577,6 +842,7 @@ class FlutterBlePeripheralManager: NSObject {
 
         guard let service = services.first else { return }
         currentService = service
+        servedFromRestore = true
 
         // The layout comes back with the service, so what each characteristic
         // allows is read off its own properties rather than from Dart, which has
@@ -616,12 +882,11 @@ class FlutterBlePeripheralManager: NSObject {
     /// Issues the advertisement that was queued while the radio was still coming up.
     func startPendingAdvertisement() {
         guard let pending = pendingAdvertisement else { return }
+        let gattService = pendingGattService
         pendingAdvertisement = nil
-        peripheralManager.startAdvertising(pending)
-
-        if let gattService = pendingGattService {
-            pendingGattService = nil
-            addService(gattService)
-        }
+        pendingGattService = nil
+        // Nobody waits on it any more; going through requestStart still stops what
+        // a background relaunch left on air, and keeps one start in flight.
+        requestStart(pending, gattService: gattService, result: nil)
     }
 }
