@@ -463,8 +463,13 @@ class FlutterBlePeripheralManager: NSObject {
                 print("[flutter_ble_peripheral] GATT service \(serviceUuid) is already served")
                 return
             }
-            peripheralManager.remove(existing)
         }
+
+        // Core Bluetooth can keep serving a service through a power cycle, even
+        // after this side has forgotten it, and adding it again would then serve
+        // two copies: a central subscribes to the old one while notifications go
+        // out on the new one. This manager serves one service, so all go first.
+        peripheralManager.removeAllServices()
 
         // The old service's subscribers and queued payloads do not carry over.
         clearServedState()
@@ -620,10 +625,11 @@ class FlutterBlePeripheralManager: NSObject {
      Forgets the service and its centrals once Core Bluetooth has dropped them.
 
      When the radio leaves `.poweredOn`, Core Bluetooth stops advertising and
-     clears every service it was serving, and restores neither. Kept here, the
-     old service would make the next start skip adding it back, since it looks
-     like it is still served. A queued advertisement is kept, as it is meant for
-     when the radio comes back.
+     does not restore it, and whether the service survives is not reliable.
+     Kept here, the old service would make the next start skip adding it back,
+     since it looks like it is still served; `addService` removes whatever
+     Core Bluetooth still has first. A queued advertisement is kept, as it is
+     meant for when the radio comes back.
      */
     func resetAfterPowerLoss() {
         clearServedState()
