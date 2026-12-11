@@ -64,6 +64,10 @@ class FlutterBlePeripheralManager: NSObject {
     /// The characteristics being served, by uuid.
     var servedCharacteristics: [CBUUID: CBMutableCharacteristic] = [:]
 
+    /// Whether the served service came back from a background relaunch rather
+    /// than from this process.
+    var servedFromRestore = false
+
     /// The uuids `sendData` can deliver on.
     var notifyingUuids: Set<CBUUID> = []
 
@@ -248,8 +252,10 @@ class FlutterBlePeripheralManager: NSObject {
                 && Set(request.characteristics.map(\.uuid)) == Set(servedCharacteristics.keys)
                 && request.characteristics.allSatisfy { wanted in
                     guard let served = servedCharacteristics[wanted.uuid] else { return false }
+                    // Core Bluetooth is not documented to give permissions back on a
+                    // restore, so a restored service is not replaced over them.
                     return served.properties == wanted.coreProperties
-                        && served.permissions == wanted.corePermissions
+                        && (servedFromRestore || served.permissions == wanted.corePermissions)
                 }
             if sameLayout {
                 print("[flutter_ble_peripheral] GATT service \(serviceUuid) is already served")
@@ -405,6 +411,7 @@ class FlutterBlePeripheralManager: NSObject {
         let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
 
         currentService = nil
+        servedFromRestore = false
         servedCharacteristics.removeAll()
         notifyingUuids.removeAll()
         writableUuids.removeAll()
@@ -603,6 +610,7 @@ class FlutterBlePeripheralManager: NSObject {
 
         guard let service = services.first else { return }
         currentService = service
+        servedFromRestore = true
 
         // The layout comes back with the service, so what each characteristic
         // allows is read off its own properties rather than from Dart, which has
