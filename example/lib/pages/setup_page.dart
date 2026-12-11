@@ -89,20 +89,6 @@ class _AdvertiseSettingsPanel extends StatelessWidget {
         ),
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
-          value: controller.useOverflowArea,
-          onChanged: locked
-              ? null
-              : (value) =>
-                    controller.update(() => controller.useOverflowArea = value),
-          title: Text('Overflow area · Apple', style: context.texts.labelLarge),
-          subtitle: Text(
-            'Keeps the service discoverable to other Apple devices while the '
-            'app is in the background.',
-            style: context.texts.bodySmall,
-          ),
-        ),
-        SwitchListTile.adaptive(
-          contentPadding: EdgeInsets.zero,
           value: controller.useExtendedAdvertisement,
           onChanged: locked
               ? null
