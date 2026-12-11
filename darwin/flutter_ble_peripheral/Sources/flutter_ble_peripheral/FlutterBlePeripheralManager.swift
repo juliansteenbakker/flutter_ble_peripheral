@@ -520,6 +520,16 @@ class FlutterBlePeripheralManager: NSObject {
             return .notSubscribed
         }
 
+        // Core Bluetooth cuts a payload down to what a central takes in one
+        // notification without saying so, so a longer one is refused here.
+        if let maximum = servedCharacteristics[uuid]?.subscribedCentrals?
+            .map(\.maximumUpdateValueLength).min(),
+           data.count > maximum {
+            print("[flutter_ble_peripheral] Cannot send data: \(data.count) bytes, "
+                  + "a subscribed central takes at most \(maximum)")
+            return .tooLarge(maximum: maximum)
+        }
+
         lastSentValues[uuid] = data
         notifyQueues[uuid, default: []].append(data)
         drainNotifyQueue(for: uuid)
@@ -563,10 +573,14 @@ class FlutterBlePeripheralManager: NSObject {
         }
     }
 
-    /// The value a central gets when it reads [uuid], or nil when nothing has
-    /// been sent on that characteristic.
+    /// The value a central gets when it reads [uuid], or nil when that
+    /// characteristic is not readable. One that nothing has been sent on yet
+    /// reads as empty.
     func readValue(for uuid: CBUUID) -> Data? {
-        lastSentValues[uuid]
+        guard servedCharacteristics[uuid]?.permissions.contains(.readable) == true else {
+            return nil
+        }
+        return lastSentValues[uuid] ?? Data()
     }
 
     // MARK: - Lifecycle Management
@@ -579,23 +593,51 @@ class FlutterBlePeripheralManager: NSObject {
     func stop() {
         // Drop anything queued, so a pending advertisement cannot start after stop.
         pendingAdvertisement = nil
+        pendingGattService = nil
         peripheralManager.stopAdvertising()
 
         if let service = currentService {
             peripheralManager.remove(service)
         }
 
+        clearServedState()
+
+        print("[flutter_ble_peripheral] Stopped advertising and removed services")
+    }
+
+    /**
+     Forgets the service and its centrals once Core Bluetooth has dropped them.
+
+     When the radio leaves `.poweredOn`, Core Bluetooth stops advertising and
+     clears every service it was serving, and restores neither. Kept here, the
+     old service would make the next start skip adding it back, since it looks
+     like it is still served. A queued advertisement is kept, as it is meant for
+     when the radio comes back.
+     */
+    func resetAfterPowerLoss() {
+        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
+        clearServedState()
+
+        for uuid in wasSubscribed {
+            subscriptionChangedHandler?.publish(
+                characteristicUuid: uuid,
+                subscribed: false,
+                anySubscribed: false
+            )
+        }
+
+        print("[flutter_ble_peripheral] Bluetooth went down, cleared the served service")
+    }
+
+    private func clearServedState() {
         currentService = nil
         servedCharacteristics.removeAll()
         notifyingUuids.removeAll()
         writableUuids.removeAll()
         subscriptions.removeAll()
         connectedCentrals.removeAll()
-        pendingGattService = nil
         notifyQueues.removeAll()
         lastSentValues.removeAll()
-
-        print("[flutter_ble_peripheral] Stopped advertising and removed services")
     }
 
     /**
@@ -717,7 +759,9 @@ class FlutterBlePeripheralManager: NSObject {
      */
     static func parseServiceUuid(_ value: String) -> CBUUID? {
         let hex = value.replacingOccurrences(of: "-", with: "")
-        guard hex.allSatisfy(\.isHexDigit) else { return nil }
+        // ASCII only: isHexDigit also accepts fullwidth digits such as "１８０Ｄ",
+        // which CBUUID cannot parse.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         switch hex.count {
         case 4, 8:
             return CBUUID(string: hex)

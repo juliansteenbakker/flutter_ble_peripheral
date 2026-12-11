@@ -299,9 +299,11 @@ class FlutterBlePeripheral {
   ///
   /// Throws a [PlatformException] with code `SEND_FAILED` when no central is
   /// subscribed, when the characteristic is not one this service notifies on,
-  /// or when the service has several notifying characteristics and none was
-  /// named; and `NOT_INITIALIZED` when no GATT server is running. See
-  /// [isSubscribed] and [onSubscriptionChanged] for how to know beforehand.
+  /// when the service has several notifying characteristics and none was
+  /// named, or, on iOS and macOS, when [data] is longer than a subscribed
+  /// central takes in one notification; and `NOT_INITIALIZED` when no GATT
+  /// server is running. See [isSubscribed] and [onSubscriptionChanged] for how
+  /// to know beforehand.
   ///
   /// A central that reads the characteristic gets the payload sent last on it.
   Future<void> sendData(Uint8List data, {String? characteristicUuid}) async {
