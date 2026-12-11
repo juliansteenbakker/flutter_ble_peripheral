@@ -27,6 +27,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.edit
@@ -38,6 +40,7 @@ import dev.steenbakker.flutter_ble_peripheral.handlers.MtuChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.SubscriptionChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.handlers.PeripheralStateChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
+import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import dev.steenbakker.flutter_ble_peripheral.models.GattServiceRequest
 import dev.steenbakker.flutter_ble_peripheral.models.SendResult
 import io.flutter.Log
@@ -77,20 +80,37 @@ class FlutterBlePeripheralManager(
     /** Bluetooth manager for accessing the BLE adapter. */
     var mBluetoothManager: BluetoothManager? = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
 
-    /** BLE advertiser for broadcasting peripheral data. */
-    var mBluetoothLeAdvertiser: BluetoothLeAdvertiser? = mBluetoothManager?.adapter?.bluetoothLeAdvertiser
+    /**
+     * The adapter's LE advertiser, looked up on every use.
+     *
+     * The adapter hands out null while Bluetooth is off, so an advertiser kept from
+     * a moment it was off would stay null after it came back on.
+     */
+    val mBluetoothLeAdvertiser: BluetoothLeAdvertiser?
+        get() = mBluetoothManager?.adapter?.bluetoothLeAdvertiser
 
-    /** Callback invoked after permission request result */
-    var permissionResultCallback: ((PeripheralBluetoothState) -> Unit)? = null
+    /**
+     * Callers waiting on the permission dialog that is open.
+     *
+     * Android shows one request at a time and cancels a second one, so every
+     * caller that arrives while it is open waits on the same answer.
+     */
+    private val permissionResultCallbacks = mutableListOf<(PeripheralBluetoothState) -> Unit>()
 
-    /** Callback invoked after enable bluetooth request */
-    var bluetoothEnabledCallback: ((Boolean) -> Unit)? = null
+    /** Callers waiting on the enable Bluetooth dialog that is open, as above. */
+    private val bluetoothEnabledCallbacks = mutableListOf<(Boolean) -> Unit>()
 
     /** GATT server instance for handling connections from centrals. */
     private var mBluetoothGattServer: BluetoothGattServer? = null
 
     /** Callback handler for GATT server events. */
     private var gattServerCallback: GattServerCallback? = null
+
+    /**
+     * The state to report once the last central disconnects: advertising only
+     * while the advertisement is still on air. Set by the plugin, which owns it.
+     */
+    var stateWithoutCentrals: () -> PeripheralState = { PeripheralState.advertising }
 
     /**
      * Payloads waiting to go out per central, each with the characteristic it
@@ -118,6 +138,26 @@ class FlutterBlePeripheralManager(
 
     /** The uuids of the characteristics `sendData` can deliver on. */
     private val notifyingUuids = mutableSetOf<UUID>()
+
+    /** The service the stack accepted, so a start asking for the same one keeps it. */
+    private var servedRequest: GattServiceRequest? = null
+
+    /** A service the stack has not answered for yet, with the start waiting on it. */
+    private class PendingServiceAdd(
+        val service: BluetoothGattService,
+        val request: GattServiceRequest,
+        var onResult: ((String?) -> Unit)?
+    )
+
+    /**
+     * The stack takes one service add at a time and answers it with whichever
+     * service is pending by then, so a second add waits in [queuedAdd] until
+     * the first one is answered.
+     */
+    private var pendingAdd: PendingServiceAdd? = null
+    private var queuedAdd: Pair<GattServiceRequest, (String?) -> Unit>? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Permissions for Bluetooth API > 31
     @RequiresApi(Build.VERSION_CODES.S)
@@ -160,23 +200,27 @@ class FlutterBlePeripheralManager(
      * @param peripheralResponse Optional scan response data
      * @param mAdvertiseCallback Callback for advertising events
      * @param gattService Optional GATT service to serve alongside the advertisement
+     * @param onServiceAdded Called on the main thread as [addService] describes
      */
     fun start(
         peripheralData: AdvertiseData,
         peripheralSettings: AdvertiseSettings,
         peripheralResponse: AdvertiseData?,
         mAdvertiseCallback: PeripheralAdvertisingCallback,
-        gattService: GattServiceRequest? = null
+        gattService: GattServiceRequest? = null,
+        onServiceAdded: (error: String?) -> Unit = { }
     ) {
-        mBluetoothLeAdvertiser!!.startAdvertising(
+        val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+
+        // Added first, so a service Android refuses fails the start before anything goes on air.
+        gattService?.let { addService(it, onServiceAdded) }
+
+        advertiser.startAdvertising(
                 peripheralSettings,
                 peripheralData,
                 peripheralResponse,
                 mAdvertiseCallback
         )
-
-        // Add GATT service if requested
-        gattService?.let { addService(it) }
     }
 
     /**
@@ -194,6 +238,7 @@ class FlutterBlePeripheralManager(
      * @param duration Duration in 10ms units (0 = no time limit)
      * @param mAdvertiseSetCallback Callback for advertising set events
      * @param gattService Optional GATT service to serve alongside the advertisement
+     * @param onServiceAdded Called on the main thread as [addService] describes
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun startSet(
@@ -205,9 +250,14 @@ class FlutterBlePeripheralManager(
         maxExtendedAdvertisingEvents: Int = 0,
         duration: Int = 0,
         mAdvertiseSetCallback: PeripheralAdvertisingSetCallback,
-        gattService: GattServiceRequest? = null
+        gattService: GattServiceRequest? = null,
+        onServiceAdded: (error: String?) -> Unit = { }
     ) {
-        mBluetoothLeAdvertiser!!.startAdvertisingSet(
+        val advertiser = mBluetoothLeAdvertiser ?: throw BluetoothOffException()
+
+        gattService?.let { addService(it, onServiceAdded) }
+
+        advertiser.startAdvertisingSet(
                 advertiseSettingsSet,
                 advertiseData,
                 peripheralResponse,
@@ -217,9 +267,6 @@ class FlutterBlePeripheralManager(
                 maxExtendedAdvertisingEvents,
                 mAdvertiseSetCallback,
         )
-
-        // Add GATT service if requested
-        gattService?.let { addService(it) }
     }
 
     /**
@@ -228,8 +275,17 @@ class FlutterBlePeripheralManager(
      * @param advertisingCallback The callback used when starting advertising
      */
     fun stop(advertisingCallback: AdvertiseCallback) {
-        mBluetoothLeAdvertiser!!.stopAdvertising(advertisingCallback)
+        stopAdvertisement(advertisingCallback)
         closeGattServer()
+    }
+
+    /** Stop a legacy advertisement and leave the GATT server running. */
+    fun stopAdvertisement(advertisingCallback: AdvertiseCallback) {
+        try {
+            mBluetoothLeAdvertiser?.stopAdvertising(advertisingCallback)
+        } catch (e: IllegalStateException) {
+            // Thrown while the adapter is turning off, which ends every advertisement anyway.
+        }
     }
 
     /**
@@ -239,88 +295,179 @@ class FlutterBlePeripheralManager(
      */
     @RequiresApi(Build.VERSION_CODES.O)
     fun stopSet(advertisingSetCallback: AdvertisingSetCallback) {
-        mBluetoothLeAdvertiser!!.stopAdvertisingSet(advertisingSetCallback)
+        stopAdvertisementSet(advertisingSetCallback)
         closeGattServer()
     }
 
+    /** Stop an advertising set and leave the GATT server running. */
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun stopAdvertisementSet(advertisingSetCallback: AdvertisingSetCallback) {
+        try {
+            mBluetoothLeAdvertiser?.stopAdvertisingSet(advertisingSetCallback)
+        } catch (e: IllegalStateException) {
+            // Thrown while the adapter is turning off, which ends every advertisement anyway.
+        }
+    }
+
     /**
-     * Add the GATT service Dart asked for, with its TX and RX characteristics.
+     * Serve the GATT service Dart asked for, replacing the one served before.
      *
      * @param request The service and characteristic uuids chosen by the caller
+     * @param onResult Called on the main thread with null once the service is served or a newer start
+     * replaced this one, or with why it is not served
+     * @throws IllegalStateException when the server cannot be opened
      */
-    fun addService(request: GattServiceRequest) {
+    fun addService(request: GattServiceRequest, onResult: (error: String?) -> Unit) {
+        val pending = pendingAdd
+        if (pending != null) {
+            // Only a newer start adds a service, so the older ones stop waiting.
+            pending.onResult?.invoke(null)
+            queuedAdd?.second?.invoke(null)
+            if (pending.request == request) {
+                pending.onResult = onResult
+                queuedAdd = null
+            } else {
+                pending.onResult = null
+                queuedAdd = request to onResult
+            }
+            return
+        }
+
+        if (request == servedRequest) {
+            onResult(null)
+            return
+        }
+
         val serviceUuid = request.serviceUuid
-        try {
-            // Create callback if not exists
-            if (gattServerCallback == null) {
-                gattServerCallback = GattServerCallback(
-                    peripheralStateChangedHandler,
-                    dataReceivedHandler,
-                    mtuChangedHandler,
-                    request.characteristics
-                )
-                gattServerCallback!!.sendResponse = { device, requestId, status, offset, value ->
-                    mBluetoothGattServer?.sendResponse(device, requestId, status, offset, value)
-                }
-                // A read gets the last value sendData pushed, so a central that
-                // subscribes late can still pick it up.
-                gattServerCallback!!.readCharacteristicValue = { uuid ->
-                    lastSentValues[uuid]
-                }
-                gattServerCallback!!.onNotificationSent = { device -> onNotificationSent(device) }
-                gattServerCallback!!.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
-                    subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
+        val existing = gattServerCallback
+        val callback = existing ?: GattServerCallback(
+            peripheralStateChangedHandler,
+            dataReceivedHandler,
+            mtuChangedHandler,
+            request.characteristics
+        ).also { created ->
+            created.sendResponse = { device, requestId, status, offset, value ->
+                mBluetoothGattServer?.sendResponse(device, requestId, status, offset, value)
+            }
+            // A read gets the last value sendData pushed, so a central that
+            // subscribes late can still pick it up.
+            created.readCharacteristicValue = { uuid ->
+                lastSentValues[uuid]
+            }
+            created.onNotificationSent = { device -> onNotificationSent(device) }
+            // An acknowledgement for a link that dropped may never come, and
+            // a central that reconnects should not get what was meant for the
+            // previous link.
+            created.onDisconnected = { device ->
+                notifyQueues.remove(device.address)
+                notifyInFlight.remove(device.address)
+            }
+            created.onSubscriptionChanged = { uuid, subscribed, anySubscribed ->
+                subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
+            }
+            // The stack answers on a binder thread. A server closed since then is ignored.
+            created.onServiceAdded = { service, success ->
+                mainHandler.post {
+                    if (gattServerCallback === created) onServiceAdded(service, success)
                 }
             }
+            // What was queued for a characteristic a central left is not for it
+            // any more, even if it subscribes again later.
+            created.onUnsubscribed = { device, uuid ->
+                notifyQueues[device.address]?.removeAll { it.first == uuid }
+            }
+            created.stateWithoutCentrals = { stateWithoutCentrals() }
+            gattServerCallback = created
+        }
 
-            // Open GATT server if not already open
-            if (mBluetoothGattServer == null) {
-                mBluetoothGattServer = mBluetoothManager?.openGattServer(context, gattServerCallback)
+        val server = mBluetoothGattServer
+            ?: mBluetoothManager?.openGattServer(context, callback)?.also {
+                mBluetoothGattServer = it
                 Log.i(TAG, "GATT server opened")
             }
+            ?: throw IllegalStateException("Could not open the GATT server")
 
-            servedCharacteristics.clear()
-            notifyingUuids.clear()
+        if (existing != null) {
+            // Adding next to the old service would serve the uuid twice, and the
+            // callback would still accept writes and subscriptions for the old layout only.
+            server.clearServices()
+            servedRequest = null
+            callback.serve(request.characteristics)
+            notifyQueues.clear()
+            lastSentValues.clear()
+        }
 
-            val service = BluetoothGattService(
-                serviceUuid,
-                BluetoothGattService.SERVICE_TYPE_PRIMARY
+        servedCharacteristics.clear()
+        notifyingUuids.clear()
+
+        val service = BluetoothGattService(
+            serviceUuid,
+            BluetoothGattService.SERVICE_TYPE_PRIMARY
+        )
+
+        for (wanted in request.characteristics) {
+            val characteristic = BluetoothGattCharacteristic(
+                wanted.uuid,
+                wanted.androidProperties,
+                wanted.androidPermissions
             )
 
-            for (wanted in request.characteristics) {
-                val characteristic = BluetoothGattCharacteristic(
-                    wanted.uuid,
-                    wanted.androidProperties,
-                    wanted.androidPermissions
-                )
-
-                // A central subscribes by writing the CCCD, so a characteristic
-                // that notifies needs one to subscribe through.
-                if (wanted.canNotify) {
-                    characteristic.addDescriptor(
-                        BluetoothGattDescriptor(
-                            CCCD_UUID,
-                            BluetoothGattDescriptor.PERMISSION_READ or
-                                BluetoothGattDescriptor.PERMISSION_WRITE
-                        )
+            // A central subscribes by writing the CCCD, so a characteristic
+            // that notifies needs one to subscribe through.
+            if (wanted.canNotify) {
+                characteristic.addDescriptor(
+                    BluetoothGattDescriptor(
+                        CCCD_UUID,
+                        BluetoothGattDescriptor.PERMISSION_READ or
+                            BluetoothGattDescriptor.PERMISSION_WRITE
                     )
-                    notifyingUuids.add(wanted.uuid)
-                }
-
-                service.addCharacteristic(characteristic)
-                servedCharacteristics[wanted.uuid] = characteristic
+                )
+                notifyingUuids.add(wanted.uuid)
             }
 
-            // Add service to GATT server
-            val added = mBluetoothGattServer?.addService(service)
-            if (added == true) {
-                Log.i(TAG, "GATT service added: $serviceUuid with ${request.characteristics.size} characteristic(s)")
-            } else {
-                Log.e(TAG, "Failed to add GATT service")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error adding GATT service: ${e.message}")
+            service.addCharacteristic(characteristic)
+            servedCharacteristics[wanted.uuid] = characteristic
         }
+
+        pendingAdd = PendingServiceAdd(service, request, onResult)
+        if (!server.addService(service)) {
+            pendingAdd = null
+            forgetService()
+            mainHandler.post { onResult("Android refused to add the GATT service $serviceUuid") }
+            return
+        }
+        Log.i(TAG, "Adding GATT service $serviceUuid with ${request.characteristics.size} characteristic(s)")
+    }
+
+    private fun onServiceAdded(service: BluetoothGattService?, success: Boolean) {
+        val pending = pendingAdd
+        if (pending == null || service?.uuid != pending.service.uuid) return
+        pendingAdd = null
+
+        if (success) {
+            servedRequest = pending.request
+            pending.onResult?.invoke(null)
+        } else {
+            forgetService()
+            pending.onResult?.invoke("Android refused to add the GATT service ${pending.request.serviceUuid}")
+        }
+
+        queuedAdd?.let { (request, onResult) ->
+            queuedAdd = null
+            try {
+                addService(request, onResult)
+            } catch (e: IllegalStateException) {
+                onResult(e.message)
+            }
+        }
+    }
+
+    /** Drop the layout of a service the stack did not take. */
+    private fun forgetService() {
+        servedRequest = null
+        servedCharacteristics.clear()
+        notifyingUuids.clear()
+        gattServerCallback?.serve(emptyList())
     }
 
     /**
@@ -358,6 +505,17 @@ class FlutterBlePeripheralManager(
             return SendResult.NotSubscribed
         }
 
+        // A notification carries at most the MTU minus its three byte header,
+        // and never more than an attribute's 512 bytes. Android would cut a
+        // longer one short, or from API 33 refuse it. A central whose MTU is
+        // unknown is not held to the default, which may be wrong for it.
+        val smallestMtu = devices.mapNotNull { callback.getMtu(it) }.minOrNull()
+        val limit = if (smallestMtu == null) 512 else minOf(smallestMtu - 3, 512)
+        if (data.size > limit) {
+            Log.w(TAG, "Cannot send data: ${data.size} bytes is more than the $limit a subscribed central takes")
+            return SendResult.TooLarge
+        }
+
         lastSentValues[uuid] = data
         devices.forEach { device ->
             notifyQueues.getOrPut(device.address) { ArrayDeque() }.addLast(uuid to data)
@@ -367,24 +525,30 @@ class FlutterBlePeripheralManager(
         return SendResult.Sent
     }
 
-    /** Sends the next queued payload to [device], if it is not already busy. */
-    private fun drainNotifyQueue(device: BluetoothDevice) {
+    /**
+     * Sends the next queued payload to [device], if it is not already busy.
+     *
+     * A payload the stack rejects gets no acknowledgement, so the one after it
+     * is tried straight away rather than waiting for the next [sendData].
+     */
+    private tailrec fun drainNotifyQueue(device: BluetoothDevice) {
         val server = mBluetoothGattServer ?: return
         if (notifyInFlight.contains(device.address)) return
 
         val queue = notifyQueues[device.address] ?: return
         val (uuid, next) = queue.removeFirstOrNull() ?: return
-        val characteristic = servedCharacteristics[uuid] ?: return
+        val characteristic = servedCharacteristics[uuid] ?: return drainNotifyQueue(device)
 
+        val confirm = gattServerCallback?.wantsIndication(device, uuid) == true
         notifyInFlight.add(device.address)
         try {
             val sent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(device, characteristic, false, next) == BluetoothStatusCodes.SUCCESS
+                server.notifyCharacteristicChanged(device, characteristic, confirm, next) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 characteristic.value = next
                 @Suppress("DEPRECATION")
-                server.notifyCharacteristicChanged(device, characteristic, false)
+                server.notifyCharacteristicChanged(device, characteristic, confirm)
             }
             if (!sent) {
                 // Nothing will acknowledge a notification that was never sent.
@@ -395,6 +559,7 @@ class FlutterBlePeripheralManager(
             Log.e(TAG, "Error sending data: ${e.message}")
             notifyInFlight.remove(device.address)
         }
+        if (!notifyInFlight.contains(device.address)) drainNotifyQueue(device)
     }
 
     /** Called once a central has acknowledged a notification. */
@@ -408,15 +573,26 @@ class FlutterBlePeripheralManager(
      */
     fun closeGattServer() {
         try {
+            gattServerCallback?.retire()
+            // Closing drops every central without a callback, so their
+            // subscriptions are reported as ended here.
+            gattServerCallback?.clearSubscriptions()
+            val waiting = listOfNotNull(pendingAdd?.onResult, queuedAdd?.second)
+            pendingAdd = null
+            queuedAdd = null
+            waiting.forEach { it(null) }
             mBluetoothGattServer?.clearServices()
             mBluetoothGattServer?.close()
             mBluetoothGattServer = null
             gattServerCallback = null
+            servedRequest = null
             servedCharacteristics.clear()
             notifyingUuids.clear()
             notifyQueues.clear()
             notifyInFlight.clear()
             lastSentValues.clear()
+            mtuChangedHandler?.clear()
+            subscriptionChangedHandler?.clear()
             Log.i(TAG, "GATT server closed")
         } catch (e: Exception) {
             Log.e(TAG, "Error closing GATT server: ${e.message}")
@@ -510,7 +686,8 @@ class FlutterBlePeripheralManager(
      */
     fun enableBluetooth(activity: Activity, callback: ((Boolean) -> Unit)?) {
         if (callback != null) {
-            bluetoothEnabledCallback = callback
+            bluetoothEnabledCallbacks.add(callback)
+            if (bluetoothEnabledCallbacks.size > 1) return
             ActivityCompat.startActivityForResult(
                 activity,
                 Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
@@ -599,7 +776,8 @@ class FlutterBlePeripheralManager(
         }
 
         // Request permission
-        permissionResultCallback = callback
+        permissionResultCallbacks.add(callback)
+        if (permissionResultCallbacks.size > 1) return null
         setPermissionRequested(activity, true)
         ActivityCompat.requestPermissions(
             activity,
@@ -608,6 +786,20 @@ class FlutterBlePeripheralManager(
         )
 
         return null
+    }
+
+    /** Answer every caller waiting on the permission dialog. */
+    fun completePermissionRequest(state: PeripheralBluetoothState) {
+        val callbacks = permissionResultCallbacks.toList()
+        permissionResultCallbacks.clear()
+        callbacks.forEach { it(state) }
+    }
+
+    /** Answer every caller waiting on the enable Bluetooth dialog. */
+    fun completeEnableRequest(enabled: Boolean) {
+        val callbacks = bluetoothEnabledCallbacks.toList()
+        bluetoothEnabledCallbacks.clear()
+        callbacks.forEach { it(enabled) }
     }
 
     /**
@@ -668,8 +860,12 @@ class FlutterBlePeripheralManager(
         onReady()
     }
 
+    /**
+     * The activity is looked up again once the permission dialog answers, since a
+     * configuration change while it was open replaces the one the request began on.
+     */
     fun ensureBluetoothReady(
-        activity: Activity,
+        currentActivity: () -> Activity?,
         onReady: () -> Unit,
         onError: (PeripheralBluetoothState) -> Unit
     ) {
@@ -678,36 +874,37 @@ class FlutterBlePeripheralManager(
             return
         }
 
-        val permissionState = requestPermission(activity) { permState ->
-            if (permState == PeripheralBluetoothState.Granted) {
-                if (!isBluetoothEnabled()) {
-                    enableBluetooth(activity) { bluetoothEnabled ->
-                        if (bluetoothEnabled) {
-                            onReady()
-                        } else {
-                            onError(PeripheralBluetoothState.TurnedOff)
-                        }
-                    }
-                } else {
-                    onReady()
-                }
-            } else {
-                onError(permState)
-            }
-        }
-
-        if (permissionState == PeripheralBluetoothState.Granted) {
-            if (!isBluetoothEnabled()) {
-                enableBluetooth(activity) { bluetoothEnabled ->
+        val enableThenReady = {
+            val activity = currentActivity()
+            when {
+                isBluetoothEnabled() -> onReady()
+                activity == null -> onError(PeripheralBluetoothState.TurnedOff)
+                else -> enableBluetooth(activity) { bluetoothEnabled ->
                     if (bluetoothEnabled) {
                         onReady()
                     } else {
                         onError(PeripheralBluetoothState.TurnedOff)
                     }
                 }
-            } else {
-                onReady()
             }
+        }
+
+        val activity = currentActivity()
+        if (activity == null) {
+            onError(PeripheralBluetoothState.Denied)
+            return
+        }
+
+        val permissionState = requestPermission(activity) { permState ->
+            if (permState == PeripheralBluetoothState.Granted) {
+                enableThenReady()
+            } else {
+                onError(permState)
+            }
+        }
+
+        if (permissionState == PeripheralBluetoothState.Granted) {
+            enableThenReady()
         }
     }
 
@@ -743,3 +940,6 @@ class FlutterBlePeripheralManager(
         return prefs.getBoolean("permission_requested", false)
     }
 }
+
+/** Thrown when advertising starts while the adapter has no LE advertiser, because Bluetooth is off. */
+class BluetoothOffException : IllegalStateException("Bluetooth is off")

@@ -4,17 +4,19 @@ import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import androidx.annotation.RequiresApi
 import dev.steenbakker.flutter_ble_peripheral.handlers.PeripheralStateChangedHandler
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
 import dev.steenbakker.flutter_ble_peripheral.models.PeripheralState
 import io.flutter.Log
-import io.flutter.plugin.common.MethodChannel
 
 @RequiresApi(Build.VERSION_CODES.O)
-class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+class PeripheralAdvertisingSetCallback(val result: StartResult, private val peripheralStateChangedHandler: PeripheralStateChangedHandler): AdvertisingSetCallback() {
+    /** Whether this set is on air, as Android last reported it. */
+    @Volatile
+    var onAir = false
+        private set
+
     /**
      * Callback triggered in response to {@link BluetoothLeAdvertiser#startAdvertisingSet}
      * indicating result of the operation. If status is ADVERTISE_SUCCESS, then advertisingSet
@@ -33,6 +35,7 @@ class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result,
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingSetStarted() status: $advertisingSet, txPOWER $txPower, status $status")
         super.onAdvertisingSetStarted(advertisingSet, txPower, status)
+        onAir = status == ADVERTISE_SUCCESS || status == ADVERTISE_FAILED_ALREADY_STARTED
         var statusText = ""
         when (status) {
             ADVERTISE_SUCCESS -> {
@@ -64,15 +67,10 @@ class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result,
             }
 
         }
-        // The thread this callback arrives on is not part of the contract, and a
-        // result may only be sent from the main thread.
-        val message = statusText
-        Handler(Looper.getMainLooper()).post {
-            if (status != ADVERTISE_SUCCESS) {
-                result.error(status.toString(), message, "startAdvertisingSet")
-            } else {
-                result.success(PeripheralBluetoothState.Ready.ordinal)
-            }
+        if (status != ADVERTISE_SUCCESS) {
+            result.error(status.toString(), statusText, "startAdvertisingSet")
+        } else {
+            result.success(PeripheralBluetoothState.Ready.ordinal)
         }
     }
 
@@ -85,6 +83,7 @@ class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result,
     override fun onAdvertisingSetStopped(advertisingSet: AdvertisingSet?) {
         Log.i("FlutterBlePeripheral", "onAdvertisingSetStopped() status: $advertisingSet")
         super.onAdvertisingSetStopped(advertisingSet)
+        onAir = false
         peripheralStateChangedHandler.publish(PeripheralState.idle)
     }
 
@@ -103,7 +102,15 @@ class PeripheralAdvertisingSetCallback(private val result: MethodChannel.Result,
     ) {
         Log.i("FlutterBlePeripheral", "onAdvertisingEnabled() status: $advertisingSet, enable $enable, status $status")
         super.onAdvertisingEnabled(advertisingSet, enable, status)
-        peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        if (status != ADVERTISE_SUCCESS) return
+        onAir = enable
+        if (enable) {
+            peripheralStateChangedHandler.publish(PeripheralState.advertising)
+        } else if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
+            // Android disables the set when its duration or event count runs out.
+            // A connected central outlives the advertisement, so connected stays.
+            peripheralStateChangedHandler.publish(PeripheralState.idle)
+        }
     }
 
     /**
