@@ -1335,10 +1335,15 @@ namespace flutter_ble_peripheral {
             peripheralState = PeripheralState::Unknown;
         }
 
-        // Switch back to UI thread before sending to Flutter
-        co_await ui_thread;
-        if (!*alive) co_return;
-        PublishState(peripheralState);
+        try {
+            // Switch back to UI thread before sending to Flutter
+            co_await ui_thread;
+            if (!*alive) co_return;
+            PublishState(peripheralState);
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
     }
 
     void FlutterBlePeripheralPlugin::PublishState(PeripheralState state) {
@@ -1505,13 +1510,17 @@ namespace flutter_ble_peripheral {
             success = false;
         }
 
-        // Switch back to UI thread before returning result
-        co_await ui_thread;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(success));
+        try {
+            // Switch back to UI thread before returning result
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(success));
+            }
         }
-
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::IsExtendedAdvertisingSupportedAsync(
@@ -1530,10 +1539,15 @@ namespace flutter_ble_peripheral {
             supported = false;
         }
 
-        co_await ui_thread;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(supported));
+        try {
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(supported));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 
@@ -1584,10 +1598,15 @@ namespace flutter_ble_peripheral {
             granted = false;
         }
 
-        co_await ui_thread;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(granted));
+        try {
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(granted));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 
