@@ -2,6 +2,7 @@ package dev.steenbakker.flutter_ble_peripheral.callbacks
 
 import android.os.Handler
 import android.os.Looper
+import dev.steenbakker.flutter_ble_peripheral.models.PeripheralBluetoothState
 import io.flutter.plugin.common.MethodChannel
 
 /**
@@ -21,6 +22,17 @@ class StartResult(private val result: MethodChannel.Result) {
         if (!answered) {
             answered = true
             result.success(state)
+        }
+    }
+
+    /**
+     * Answer a start a newer one replaced as ready, whatever it was still waiting
+     * on, since the newer start answers its own caller.
+     */
+    fun superseded() = handler.post {
+        if (!answered) {
+            answered = true
+            result.success(PeripheralBluetoothState.Ready.ordinal)
         }
     }
 

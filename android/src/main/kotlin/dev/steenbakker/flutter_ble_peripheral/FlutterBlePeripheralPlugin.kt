@@ -115,6 +115,7 @@ class FlutterBlePeripheralPlugin :
         // Android ends advertising and the GATT server when the adapter turns off
         // and does not resume them, so both are forgotten and a new start begins cleanly.
         if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+            waitingStart()?.success(PeripheralBluetoothState.TurnedOff.ordinal)
             advertisingCallback = null
             advertisingSetCallback = null
             flutterBlePeripheralManager?.closeGattServer()
@@ -369,7 +370,7 @@ class FlutterBlePeripheralPlugin :
      * replaces it answers its own caller. Stopped, Android would never report it.
      */
     private fun stopPreviousAdvertisement() {
-        waitingStart()?.success(PeripheralBluetoothState.Ready.ordinal)
+        waitingStart()?.superseded()
         advertisingCallback?.let { flutterBlePeripheralManager?.stopAdvertisement(it) }
         advertisingCallback = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
