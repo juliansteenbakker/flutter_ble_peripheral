@@ -29,6 +29,10 @@ extension FlutterBlePeripheralManager: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state != .poweredOn {
+            abandonStartsWithoutRadio()
+        }
+
         var state: PeripheralState
         switch peripheral.state {
         case .poweredOn:

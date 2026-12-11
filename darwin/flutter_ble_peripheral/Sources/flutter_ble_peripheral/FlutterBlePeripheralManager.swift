@@ -103,12 +103,24 @@ class FlutterBlePeripheralManager: NSObject {
     /// irrelevant, so its callback is only used to move on.
     private var inFlightSuperseded = false
 
+    /// What the start in flight advertises, kept to queue it again if the radio
+    /// goes down before it is answered.
+    private var inFlightRequest: (advertisementData: [String: Any], gattService: GattServiceRequest?)?
+
     /// The start waiting for the one in flight to be answered.
-    private var queuedStart: (advertisementData: [String: Any], gattService: GattServiceRequest?, result: FlutterResult)?
+    private var queuedStart: (advertisementData: [String: Any], gattService: GattServiceRequest?, result: FlutterResult?)?
 
     /// Tells the timeout of the start in flight apart from one left over from an
     /// earlier start.
     private var startToken = 0
+
+    /// Starts that timed out but whose `peripheralManagerDidStartAdvertising` may
+    /// still come. Callbacks arrive in order, so these are skipped before the one
+    /// of the start in flight.
+    private var lateStartCallbacks = 0
+
+    /// Tells the expiry of the late callbacks apart from one of an earlier timeout.
+    private var lateStartToken = 0
 
     // MARK: - Connection Tracking
 
@@ -250,6 +262,15 @@ class FlutterBlePeripheralManager: NSObject {
         pendingAdvertisement = nil
         pendingGattService = nil
 
+        requestStart(advertisementData, gattService: gattService, result: result)
+    }
+
+    /// Issues a start, or queues it behind the one in flight.
+    private func requestStart(
+        _ advertisementData: [String: Any],
+        gattService: GattServiceRequest?,
+        result: FlutterResult?
+    ) {
         guard !startInFlight else {
             // This start replaces the ones still waiting, which answer their own
             // callers, and goes out once the one in flight has been answered.
@@ -270,21 +291,13 @@ class FlutterBlePeripheralManager: NSObject {
     ) {
         startInFlight = true
         inFlightSuperseded = false
+        inFlightRequest = (advertisementData, gattService)
         waitingStart = result
         startToken += 1
         let token = startToken
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
             guard let self = self, self.startInFlight, self.startToken == token else { return }
-            self.startInFlight = false
-            // Stopped, so an advertisement reported after this does not run unseen.
-            self.peripheralManager.stopAdvertising()
-            self.answerWaitingStart(FlutterError(
-                code: "ADVERTISE_TIMEOUT",
-                message: "Core Bluetooth did not report the advertisement started "
-                    + "within \(Int(Self.startTimeout * 1000)) ms",
-                details: nil
-            ))
-            self.issueQueuedStart()
+            self.timeOutStartInFlight()
         }
 
         // Core Bluetooth answers a second startAdvertising with "advertising is
@@ -301,6 +314,35 @@ class FlutterBlePeripheralManager: NSObject {
         }
     }
 
+    private func timeOutStartInFlight() {
+        startInFlight = false
+        inFlightRequest = nil
+
+        // Its callback may still come, and must not be taken for the next start's.
+        // It is forgotten after a while, so one that never comes cannot make every
+        // later start time out.
+        lateStartCallbacks += 1
+        lateStartToken += 1
+        let lateToken = lateStartToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            guard let self = self, self.lateStartToken == lateToken else { return }
+            self.lateStartCallbacks = 0
+        }
+
+        // Stopped, so an advertisement reported after this does not run unseen.
+        peripheralManager.stopAdvertising()
+        if !anySubscribed {
+            stateChangedHandler.publishPeripheralState(state: .idle)
+        }
+        answerWaitingStart(FlutterError(
+            code: "ADVERTISE_TIMEOUT",
+            message: "Core Bluetooth did not report the advertisement started "
+                + "within \(Int(Self.startTimeout * 1000)) ms",
+            details: nil
+        ))
+        issueQueuedStart()
+    }
+
     /**
      Takes the outcome of the start in flight, reported by
      `peripheralManagerDidStartAdvertising`.
@@ -309,12 +351,18 @@ class FlutterBlePeripheralManager: NSObject {
      start came in meanwhile, or the start already timed out.
      */
     func finishStartInFlight(started: Bool) -> Bool {
+        if lateStartCallbacks > 0 {
+            lateStartCallbacks -= 1
+            // Late, for a start that timed out; the one in flight is still to come.
+            if startInFlight { return false }
+        }
         guard startInFlight else {
             // Late, after the timeout already stopped it and answered the caller.
             if started { peripheralManager.stopAdvertising() }
             return false
         }
         startInFlight = false
+        inFlightRequest = nil
         startToken += 1
 
         guard !inFlightSuperseded else {
@@ -344,7 +392,37 @@ class FlutterBlePeripheralManager: NSObject {
         if startInFlight { inFlightSuperseded = true }
         if let queued = queuedStart {
             queuedStart = nil
-            queued.result(answer)
+            queued.result?(answer)
+        }
+    }
+
+    /**
+     Ends the starts still waiting once the radio has left `.poweredOn`.
+
+     Core Bluetooth will not report them any more. They are answered with the
+     Bluetooth state, as a start made while the radio is down is, and the newest
+     is queued to go out once it is back.
+     */
+    func abandonStartsWithoutRadio() {
+        let newest = queuedStart.map { (advertisementData: $0.advertisementData, gattService: $0.gattService) }
+            ?? (inFlightSuperseded ? nil : inFlightRequest)
+        let answer = bluetoothState.rawValue
+
+        startInFlight = false
+        inFlightSuperseded = false
+        inFlightRequest = nil
+        startToken += 1
+        lateStartCallbacks = 0
+        lateStartToken += 1
+
+        answerWaitingStart(answer)
+        if let queued = queuedStart {
+            queuedStart = nil
+            queued.result?(answer)
+        }
+        if let newest = newest {
+            pendingAdvertisement = newest.advertisementData
+            pendingGattService = newest.gattService
         }
     }
 
@@ -743,8 +821,8 @@ class FlutterBlePeripheralManager: NSObject {
         let gattService = pendingGattService
         pendingAdvertisement = nil
         pendingGattService = nil
-        // Nobody waits on it any more; going through issueStart still stops what a
-        // background relaunch left on air, and keeps one start in flight.
-        issueStart(pending, gattService: gattService, result: nil)
+        // Nobody waits on it any more; going through requestStart still stops what
+        // a background relaunch left on air, and keeps one start in flight.
+        requestStart(pending, gattService: gattService, result: nil)
     }
 }
