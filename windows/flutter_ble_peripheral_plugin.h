@@ -302,6 +302,10 @@ namespace flutter_ble_peripheral {
         // Hands the current state to a listener that just attached.
         void SendCurrentState();
 
+        // Hands the current subscriptions to a listener that just attached, since a
+        // central may have subscribed before Dart listened.
+        void SendCurrentSubscriptions();
+
         // The state a Bluetooth radio in this state puts the peripheral in.
         PeripheralState StateOf(RadioState radio_state) const;
 
