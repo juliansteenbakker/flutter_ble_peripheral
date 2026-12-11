@@ -172,44 +172,56 @@ namespace flutter_ble_peripheral {
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::InitializeAsync() {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        // Found into a local and only stored on the UI thread, since a lookup
+        // run again later races the method handler reading the radio.
+        Radio found{ nullptr };
         try {
             auto bluetoothAdapter = co_await BluetoothAdapter::GetDefaultAsync();
             if (bluetoothAdapter) {
-                bluetoothRadio = co_await bluetoothAdapter.GetRadioAsync();
+                found = co_await bluetoothAdapter.GetRadioAsync();
             } else {
                 // Adapter unreachable via default path (e.g. disabled in Device Manager).
                 // Enumerate radios directly so we can distinguish disabled from unsupported.
                 auto radios = co_await Radio::GetRadiosAsync();
                 for (auto const& radio : radios) {
                     if (radio.Kind() == RadioKind::Bluetooth) {
-                        bluetoothRadio = radio;
+                        found = radio;
                         break;
                     }
                 }
             }
-            if (bluetoothRadio) {
-                radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
-            }
         }
         catch (...) {
-            bluetoothRadio = nullptr;
+            found = nullptr;
         }
 
         // Until this has run there is no radio to report on, so a listener that
         // attached in the meantime is still sitting on unknown, and a start() is
         // still waiting on a radio that had not been found yet.
-        auto state = CurrentState();
         try {
-            co_await ui_thread_;
+            co_await ui_thread;
             if (!*alive) co_return;
+            if (found && !bluetoothRadio) {
+                bluetoothRadio = found;
+                radioStateChangedToken = bluetoothRadio.StateChanged({ this, &FlutterBlePeripheralPlugin::OnRadioStateChanged });
+            }
             if (!StartPendingAdvertisement()) {
-                PublishState(state);
+                PublishState(CurrentState());
             }
 
             radio_looked_up_ = true;
             auto waiting = std::move(waiting_on_radio_);
             waiting_on_radio_.clear();
-            for (auto& work : waiting) work();
+            // One that throws must not leave the calls queued behind it
+            // unanswered.
+            for (auto& work : waiting) {
+                try {
+                    work();
+                }
+                catch (...) {
+                }
+            }
         }
         catch (...) {
             // An exception leaving here would take the process with it, and there
@@ -217,7 +229,18 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    void FlutterBlePeripheralPlugin::LookUpMissingRadio() {
+        // An adapter that turns up after launch, a dongle plugged in later or a
+        // driver slow at boot, is only found by looking again. The Radio object
+        // itself survives Bluetooth being turned off and on.
+        if (radio_looked_up_ && !bluetoothRadio) {
+            radio_looked_up_ = false;
+            InitializeAsync();
+        }
+    }
+
     void FlutterBlePeripheralPlugin::WhenRadioReady(std::function<void()> work) {
+        LookUpMissingRadio();
         if (radio_looked_up_) {
             work();
             return;
@@ -418,39 +441,30 @@ namespace flutter_ble_peripheral {
     // service uuids, whether through the properties or as data sections of their
     // own. Both are still validated, so that a malformed uuid is reported the way
     // Android and Apple report it, but neither reaches the air.
-    bool FlutterBlePeripheralPlugin::BuildAdvertisement(
-        const EncodableMap& arguments, bool serving_gatt) {
-        auto advertisement = bluetoothLEPublisher.Advertisement();
-
-        // Rebuild from scratch, so repeated calls do not stack up.
-        advertisement.ManufacturerData().Clear();
-        advertisement.DataSections().Clear();
+    FlutterBlePeripheralPlugin::AdvertisementRequest
+        FlutterBlePeripheralPlugin::ParseAdvertisement(
+            const EncodableMap& arguments, bool serving_gatt) {
+        AdvertisementRequest request;
 
         // How long to advertise for, from WindowsAdvertiseSettings. Zero leaves
         // the advertisement up, matching what Android does with its own timeout.
         // Unlike Android this applies on the extended path too, since a Windows
         // publisher has no per-set duration to end it instead.
         auto timeout = ReadInt(arguments, "windowstimeout").value_or(0);
-        advertise_timeout_ = std::chrono::milliseconds(std::max<std::int64_t>(timeout, 0));
+        request.timeout = std::chrono::milliseconds(std::max<std::int64_t>(timeout, 0));
 
         // `manufacturerDataBytes` is the same payload as `manufacturerData`, sent as
         // a byte buffer rather than a list of ints.
-        auto manufacturerBytes = ReadBytes(arguments, "manufacturerDataBytes");
-        if (!manufacturerBytes) {
-            manufacturerBytes = ReadBytes(arguments, "manufacturerData");
+        request.manufacturer_data = ReadBytes(arguments, "manufacturerDataBytes");
+        if (!request.manufacturer_data) {
+            request.manufacturer_data = ReadBytes(arguments, "manufacturerData");
         }
-        if (manufacturerBytes) {
+        if (request.manufacturer_data) {
             auto manufacturerId = ReadInt(arguments, "manufacturerId");
             if (!manufacturerId) {
                 throw InvalidArgument("manufacturerData needs a manufacturerId");
             }
-
-            auto manufacturerData = Advertisement::BluetoothLEManufacturerData();
-            manufacturerData.CompanyId(static_cast<uint16_t>(*manufacturerId));
-            auto dataWriter = DataWriter();
-            dataWriter.WriteBytes(*manufacturerBytes);
-            manufacturerData.Data(dataWriter.DetachBuffer());
-            advertisement.ManufacturerData().Append(manufacturerData);
+            request.manufacturer_id = static_cast<uint16_t>(*manufacturerId);
         }
 
         // When the plural `serviceUuids` is set the singular `serviceUuid` is not
@@ -483,69 +497,94 @@ namespace flutter_ble_peripheral {
                 throw InvalidArgument("serviceData needs a serviceDataUuid");
             }
 
-            uint8_t dataType = 0;
-            auto section = ServiceDataPrefix(ParseServiceUuid(*serviceDataUuid), dataType);
+            auto& section = request.service_data.emplace(ServiceDataPrefix(
+                ParseServiceUuid(*serviceDataUuid), request.service_data_type));
             section.insert(section.end(), serviceData->begin(), serviceData->end());
-
-            auto dataWriter = DataWriter();
-            dataWriter.WriteBytes(section);
-            advertisement.DataSections().Append(
-                BluetoothLEAdvertisementDataSection(dataType, dataWriter.DetachBuffer()));
         }
 
         // The publisher fails to start on an empty payload, with an error that says
         // nothing about why. A GATT service advertises itself, so with one there is
         // still something on air and the publisher is simply left alone.
-        bool has_payload = advertisement.ManufacturerData().Size() > 0 ||
-            advertisement.DataSections().Size() > 0;
-        if (!has_payload && !serving_gatt) {
+        if (!request.HasPayload() && !serving_gatt) {
             throw InvalidArgument(
                 "Windows can only advertise manufacturerData and serviceData, "
                 "one of which has to be set");
         }
+        return request;
+    }
+
+    void FlutterBlePeripheralPlugin::ApplyAdvertisement(
+        const AdvertisementRequest& request, const EncodableMap& arguments) {
+        // Rebuild from scratch, so repeated calls do not stack up.
+        auto advertisement = bluetoothLEPublisher.Advertisement();
+        advertisement.ManufacturerData().Clear();
+        advertisement.DataSections().Clear();
+        advertise_timeout_ = request.timeout;
+
+        if (request.manufacturer_data) {
+            auto manufacturerData = Advertisement::BluetoothLEManufacturerData();
+            manufacturerData.CompanyId(request.manufacturer_id);
+            auto dataWriter = DataWriter();
+            dataWriter.WriteBytes(*request.manufacturer_data);
+            manufacturerData.Data(dataWriter.DetachBuffer());
+            advertisement.ManufacturerData().Append(manufacturerData);
+        }
+        if (request.service_data) {
+            auto dataWriter = DataWriter();
+            dataWriter.WriteBytes(*request.service_data);
+            advertisement.DataSections().Append(BluetoothLEAdvertisementDataSection(
+                request.service_data_type, dataWriter.DetachBuffer()));
+        }
 
         ApplyWindowsSettings(arguments);
-        return has_payload;
     }
 
     // The WindowsAdvertiseSettings fields, which sit on the publisher rather than
     // on the advertisement. Each is a no-op on a build of Windows that predates
     // it, and the calls throw there rather than returning a status, so a failure
     // is swallowed instead of taking the whole advertisement down with it.
+    //
+    // The publisher is reused from one start to the next, so every field is set
+    // each time, back to its default when it was not given; otherwise a setting
+    // from an earlier start would carry over.
     void FlutterBlePeripheralPlugin::ApplyWindowsSettings(const EncodableMap& arguments) {
         if (auto flags = ReadInt(arguments, "windowsflags")) {
             bluetoothLEPublisher.Advertisement().Flags(
                 static_cast<BluetoothLEAdvertisementFlags>(*flags));
         }
+        else {
+            bluetoothLEPublisher.Advertisement().Flags(nullptr);
+        }
 
         // Extended advertising is what lifts the legacy payload limits, so it has
         // to be set before anything that only fits in an extended advertisement.
-        if (ReadBool(arguments, "windowsuseExtendedAdvertisement").value_or(false)) {
-            try {
-                bluetoothLEPublisher.UseExtendedAdvertisement(true);
-            }
-            catch (...) {
-                // Unsupported on this build of Windows.
-            }
+        try {
+            bluetoothLEPublisher.UseExtendedAdvertisement(
+                ReadBool(arguments, "windowsuseExtendedAdvertisement").value_or(false));
+        }
+        catch (...) {
+            // Unsupported on this build of Windows.
         }
 
-        if (auto txPower = ReadInt(arguments, "windowspreferredTransmitPowerLevel")) {
-            try {
+        try {
+            if (auto txPower = ReadInt(arguments, "windowspreferredTransmitPowerLevel")) {
                 bluetoothLEPublisher.PreferredTransmitPowerLevelInDBm(
                     static_cast<std::int16_t>(*txPower));
             }
-            catch (...) {
-                // Unsupported on this build of Windows.
+            else {
+                bluetoothLEPublisher.PreferredTransmitPowerLevelInDBm(nullptr);
             }
         }
+        catch (...) {
+            // Unsupported on this build of Windows.
+        }
 
-        if (ReadBool(arguments, "includeTxPowerLevel").value_or(false)) {
-            try {
-                bluetoothLEPublisher.IncludeTransmitPowerLevel(true);
-            }
-            catch (...) {
-                // Unsupported on this build of Windows.
-            }
+        try {
+            bluetoothLEPublisher.IncludeTransmitPowerLevel(
+                ReadBool(arguments, "includeTxPowerLevel").value_or(false));
+        }
+        catch (...) {
+            // Unsupported on this build of Windows.
         }
     }
 
@@ -565,6 +604,7 @@ namespace flutter_ble_peripheral {
         winrt::guid service_uuid,
         std::vector<GattCharacteristicRequest> characteristics) {
         auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
 
         // Built into locals and only committed to the plugin once it is whole, so
         // that a stop or a teardown arriving while this is in flight leaves nothing
@@ -621,7 +661,7 @@ namespace flutter_ble_peripheral {
 
         // The plugin is only touched on the UI thread, and only while it is still
         // the service this start was asked for.
-        co_await ui_thread_;
+        co_await ui_thread;
         if (!lifetime->load() || token != gatt_token_) co_return false;
 
         gatt_provider_ = provider;
@@ -658,10 +698,19 @@ namespace flutter_ble_peripheral {
     winrt::fire_and_forget FlutterBlePeripheralPlugin::StartGattServerAndAdvertise(
         std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
         auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
         auto request = *gatt_request_;
 
         StopGattServer();
         auto token = ++gatt_token_;
+        auto build = std::make_shared<GattBuild>();
+        gatt_build_ = build;
+
+        // Windows has never been seen to leave the build hanging, but nothing
+        // promises it, so whichever of the build and the timeout ends first
+        // answers, the way Android and Apple bound their starts.
+        auto settled = std::make_shared<bool>(false);
+        TimeOutGattBuild(token, settled, build, result);
 
         bool served = false;
         try {
@@ -674,44 +723,98 @@ namespace flutter_ble_peripheral {
             served = false;
         }
 
-        co_await ui_thread_;
-        if (!lifetime->load()) co_return;
+        try {
+            co_await ui_thread;
+        }
+        catch (...) {
+            // Only fails while the app is going down; nothing is left to answer.
+            co_return;
+        }
+        if (!lifetime->load() || *settled) co_return;
+        *settled = true;
+        if (gatt_build_ == build) gatt_build_.reset();
 
         // There is no result to answer when the radio came up on its own and the
         // held advertisement is being issued rather than a start() waiting on it.
         auto* answer = (result && *result) ? result->get() : nullptr;
 
-        // A stop or a newer start arrived while this one was still building. What
-        // it left behind is not this call's to undo, so only the answer is left.
+        // A stop, a newer start or the radio going off arrived while this one was
+        // still building. What it left behind is not this call's to undo, so only
+        // the answer is left.
         if (token != gatt_token_) {
-            if (answer) {
-                if (gatt_request_) {
-                    // A newer start took over and answers its own caller.
-                    answer->Success(static_cast<int>(BluetoothPeripheralState::Ready));
-                }
-                else {
-                    answer->Error(
-                        "start_cancelled", "Stopped before the GATT service came up");
-                }
-            }
+            if (answer) AnswerInterruptedBuild(*answer, *build);
             co_return;
         }
 
+        // A held-back start issued when the radio came on skipped publishing the
+        // radio's state, expecting this to report one, so a failure reports the
+        // radio's state instead.
         if (!served) {
             StopGattServer();
             gatt_request_.reset();
+            PublishState(CurrentState());
             if (answer) answer->Error("start_failed", "Failed to serve the GATT service");
             co_return;
         }
 
         try {
-            auto state = StartAdvertising();
-            if (answer) answer->Success(static_cast<int>(state));
+            AnswerStart(result, StartAdvertising());
         }
         catch (...) {
             StopGattServer();
             gatt_request_.reset();
-            if (answer) answer->Error("start_failed", "Failed to start advertising");
+            PublishState(CurrentState());
+            if (result && *result) {
+                (*result)->Error("start_failed", "Failed to start advertising");
+                result->reset();
+            }
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutGattBuild(
+        uint32_t token, std::shared_ptr<bool> settled, std::shared_ptr<GattBuild> build,
+        std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await winrt::resume_after(kGattBuildTimeout);
+            co_await ui_thread;
+            if (!*alive || *settled) co_return;
+            *settled = true;
+            if (gatt_build_ == build) gatt_build_.reset();
+
+            auto* answer = (result && *result) ? result->get() : nullptr;
+            if (token != gatt_token_) {
+                // Interrupted while building, the same as the build would answer it.
+                if (answer) AnswerInterruptedBuild(*answer, *build);
+                co_return;
+            }
+
+            // Takes the token too, so a build that finishes later stays down.
+            StopGattServer();
+            gatt_request_.reset();
+            PublishState(CurrentState());
+            if (answer) {
+                answer->Error("ADVERTISE_TIMEOUT",
+                    "Windows did not finish building the GATT service within 3000 ms");
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::AnswerInterruptedBuild(
+        flutter::MethodResult<EncodableValue>& answer, const GattBuild& build) {
+        if (build.superseded) {
+            answer.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+        }
+        else if (build.held) {
+            // Held back like a start made while the radio was off.
+            answer.Success(static_cast<int>(BluetoothPeripheralState::TurnedOff));
+        }
+        else {
+            answer.Error("start_cancelled", "Stopped before the GATT service came up");
         }
     }
 
@@ -783,6 +886,7 @@ namespace flutter_ble_peripheral {
         }
         gatt_advertising_ = false;
         gatt_provider_ = nullptr;
+        ForgetSessions();
 
         // Nothing is served any more, so anything that was subscribed is not.
         if (subscription_sink_) {
@@ -796,118 +900,411 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    // Completes a request's deferral, which throws once the request is gone.
+    void CompleteDeferral(winrt::Windows::Foundation::Deferral const& deferral) {
+        if (!deferral) return;
+        try {
+            deferral.Complete();
+        }
+        catch (...) {
+            // Already answered or timed out.
+        }
+    }
+
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnReadRequested(
         GattLocalCharacteristic const& characteristic,
         GattReadRequestedEventArgs const& args) {
         auto lifetime = alive_;
-        auto uuid = characteristic.Uuid();
-        auto deferral = args.GetDeferral();
-        auto request = co_await args.GetRequestAsync();
-        if (request && lifetime->load()) {
-            // A value longer than the MTU is fetched in pieces, each with a
-            // larger offset, so only the tail is answered each time. This runs off
-            // the UI thread, where sendData replaces the payload, so the tail is
-            // taken under the lock rather than answered from the payload itself.
-            auto offset = static_cast<size_t>(request.Offset());
-            std::optional<std::vector<uint8_t>> tail;
-            {
-                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
-                const auto* entry = FindCharacteristic(uuid);
-                if (entry && offset <= entry->last_sent.size()) {
-                    tail.emplace(entry->last_sent.begin() + offset, entry->last_sent.end());
+        winrt::Windows::Foundation::Deferral deferral{ nullptr };
+        // An exception leaving a fire_and_forget coroutine ends the process, and
+        // answering a central that has just disconnected can throw.
+        try {
+            auto uuid = characteristic.Uuid();
+            deferral = args.GetDeferral();
+            TrackSession(args.Session());
+            auto request = co_await args.GetRequestAsync();
+            if (request && lifetime->load()) {
+                // A value longer than the MTU is fetched in pieces, each with a
+                // larger offset, so only the tail is answered each time. This runs off
+                // the UI thread, where sendData replaces the payload, so the tail is
+                // taken under the lock rather than answered from the payload itself.
+                auto offset = static_cast<size_t>(request.Offset());
+                std::optional<std::vector<uint8_t>> tail;
+                {
+                    std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                    const auto* entry = FindCharacteristic(uuid);
+                    if (entry && offset <= entry->last_sent.size()) {
+                        tail.emplace(entry->last_sent.begin() + offset, entry->last_sent.end());
+                    }
+                }
+
+                if (!tail) {
+                    request.RespondWithProtocolError(GattProtocolError::InvalidOffset());
+                }
+                else {
+                    DataWriter writer;
+                    writer.WriteBytes(*tail);
+                    request.RespondWithValue(writer.DetachBuffer());
                 }
             }
-
-            if (!tail) {
-                request.RespondWithProtocolError(GattProtocolError::InvalidOffset());
-            }
-            else {
-                DataWriter writer;
-                writer.WriteBytes(*tail);
-                request.RespondWithValue(writer.DetachBuffer());
-            }
         }
-        deferral.Complete();
+        catch (...) {
+            // The central is gone; there is nobody left to answer.
+        }
+        CompleteDeferral(deferral);
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnWriteRequested(
         GattLocalCharacteristic const& characteristic,
         GattWriteRequestedEventArgs const& args) {
         auto lifetime = alive_;
-        auto uuid = characteristic.Uuid();
-        auto deferral = args.GetDeferral();
-        auto request = co_await args.GetRequestAsync();
-        if (request) {
-            auto reader = DataReader::FromBuffer(request.Value());
-            std::vector<uint8_t> bytes(reader.UnconsumedBufferLength());
-            reader.ReadBytes(bytes);
+        auto ui_thread = ui_thread_;
+        // Taken before the first suspension, in the order Windows raised the
+        // writes: each resumes on its own threadpool thread, so they can reach
+        // the UI thread in any order, and a central streaming chunks needs them
+        // handed on in the order it sent them.
+        auto sequence = write_sequence_++;
+        winrt::Windows::Foundation::Deferral deferral{ nullptr };
 
-            if (request.Option() == GattWriteOption::WriteWithResponse) {
-                request.Respond();
-            }
+        std::optional<ReceivedWrite> received;
+        // Same as a read: a throw here would end the process.
+        try {
+            auto uuid = characteristic.Uuid();
+            deferral = args.GetDeferral();
+            TrackSession(args.Session());
+            auto request = co_await args.GetRequestAsync();
+            if (request) {
+                auto reader = DataReader::FromBuffer(request.Value());
+                std::vector<uint8_t> bytes(reader.UnconsumedBufferLength());
+                reader.ReadBytes(bytes);
 
-            co_await ui_thread_;
-            if (lifetime->load() && data_received_sink_ && !bytes.empty()) {
-                data_received_sink_->Success(EncodableValue(EncodableMap{
-                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
-                    { EncodableValue("data"), EncodableValue(bytes) },
-                }));
+                if (request.Option() == GattWriteOption::WriteWithResponse) {
+                    request.Respond();
+                }
+                received = ReceivedWrite{ uuid, std::move(bytes) };
             }
         }
-        deferral.Complete();
+        catch (...) {
+            // Still delivered, as nothing, so the writes behind it are not held up.
+        }
+
+        try {
+            co_await ui_thread;
+            if (lifetime->load()) DeliverWrite(sequence, std::move(received));
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+        CompleteDeferral(deferral);
+    }
+
+    void FlutterBlePeripheralPlugin::DeliverWrite(
+        uint64_t sequence, std::optional<ReceivedWrite> received) {
+        pending_writes_[sequence] = std::move(received);
+        for (auto it = pending_writes_.find(next_write_); it != pending_writes_.end();
+             it = pending_writes_.find(next_write_)) {
+            if (it->second && data_received_sink_ && !it->second->data.empty()) {
+                data_received_sink_->Success(EncodableValue(EncodableMap{
+                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(it->second->uuid)) },
+                    { EncodableValue("data"), EncodableValue(it->second->data) },
+                }));
+            }
+            pending_writes_.erase(it);
+            next_write_++;
+        }
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnSubscribersChanged(
         GattLocalCharacteristic const& characteristic,
         winrt::Windows::Foundation::IInspectable const&) {
         auto lifetime = alive_;
-        auto uuid = characteristic.Uuid();
-        auto clients = characteristic.SubscribedClients();
-        bool subscribed = clients.Size() > 0;
+        auto ui_thread = ui_thread_;
+        // Same as a read: a throw here would end the process.
+        try {
+            auto uuid = characteristic.Uuid();
+            GattLocalCharacteristic source = characteristic;
 
-        // The MTU is per client; the smallest is what a notification to all of
-        // them has to fit in.
-        int mtu = 0;
-        for (auto const& client : clients) {
-            auto size = static_cast<int>(client.MaxNotificationSize());
-            if (mtu == 0 || size < mtu) mtu = size;
+            co_await ui_thread;
+            if (!lifetime->load()) co_return;
+
+            // Read once on the UI thread rather than snapshotted when the event was
+            // raised: a subscribe and an unsubscribe close together can reach here
+            // in either order, and the current value is right for both.
+            auto clients = source.SubscribedClients();
+            bool subscribed = clients.Size() > 0;
+
+            // Each central's MTU is reported from its session.
+            for (auto const& client : clients) {
+                TrackSession(client.Session());
+            }
+
+            bool changed = false;
+            bool any_subscribed = false;
+            {
+                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                if (auto* entry = FindCharacteristic(uuid)) {
+                    changed = entry->subscribed != subscribed;
+                    entry->subscribed = subscribed;
+                }
+                any_subscribed = AnySubscribed();
+            }
+
+            if (changed) {
+                if (subscription_sink_) {
+                    subscription_sink_->Success(EncodableValue(EncodableMap{
+                        { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
+                        { EncodableValue("subscribed"), EncodableValue(subscribed) },
+                        { EncodableValue("anySubscribed"), EncodableValue(any_subscribed) },
+                    }));
+                }
+                // Windows reports subscribers and never a bare connection, so a
+                // subscription is as close as it gets to one, the way Apple reports it.
+                if (any_subscribed) {
+                    PublishState(PeripheralState::Connected);
+                }
+                else {
+                    // The advertisement may have timed out while a central was
+                    // subscribed, and then nothing is on air any more.
+                    PublishState(IsAdvertising() ? PeripheralState::Advertising
+                                                 : PeripheralState::Idle);
+                }
+            }
         }
-
-        co_await ui_thread_;
-        if (!lifetime->load()) co_return;
-
-        bool changed = false;
-        bool any_subscribed = false;
-        {
-            std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
-            if (auto* entry = FindCharacteristic(uuid)) {
-                changed = entry->subscribed != subscribed;
-                entry->subscribed = subscribed;
-            }
-            any_subscribed = AnySubscribed();
+        catch (...) {
+            // The subscriber list went away with the radio; the next change reports it.
         }
+    }
 
-        if (changed) {
-            if (subscription_sink_) {
-                subscription_sink_->Success(EncodableValue(EncodableMap{
-                    { EncodableValue("characteristicUuid"), EncodableValue(FormatUuid(uuid)) },
-                    { EncodableValue("subscribed"), EncodableValue(subscribed) },
-                    { EncodableValue("anySubscribed"), EncodableValue(any_subscribed) },
-                }));
+    void FlutterBlePeripheralPlugin::HandleStart(
+        const EncodableValue& call_arguments,
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        // Whether this call took down an advertisement that was on air, so a
+        // start that then fails can say nothing is any more.
+        bool replaced = false;
+        try {
+            const auto* arguments = std::get_if<EncodableMap>(&call_arguments);
+            if (!arguments) {
+                result->Error("invalid_arguments", "Arguments are not a map");
+                return;
             }
-            // Windows reports subscribers and never a bare connection, so a
-            // subscription is as close as it gets to one, the way Apple reports it.
-            if (any_subscribed) {
-                PublishState(PeripheralState::Connected);
+
+            // A Windows GATT service advertises itself, separately from the
+            // publisher, and that is also what makes the peripheral
+            // connectable and puts the service uuid on air. The uuids are
+            // parsed here rather than where the service is built, since that
+            // runs as a coroutine, where a throw would take the process down
+            // instead of reaching Dart.
+            // Only stored once everything has been checked, so a start that
+            // fails validation leaves the service of the one before it alone.
+            std::optional<GattRequest> request;
+            if (auto service_uuid = ReadString(*arguments, "gattServiceUuid")) {
+                auto entry = arguments->find(EncodableValue("gattCharacteristics"));
+                const flutter::EncodableList* list = entry == arguments->end()
+                    ? nullptr
+                    : std::get_if<flutter::EncodableList>(&entry->second);
+                if (!list || list->empty()) {
+                    throw InvalidArgument("gattServiceUuid needs gattCharacteristics");
+                }
+
+                std::vector<GattCharacteristicRequest> characteristics;
+                for (const auto& value : *list) {
+                    const auto* map = std::get_if<EncodableMap>(&value);
+                    if (!map) {
+                        throw InvalidArgument("A gatt characteristic must be a map");
+                    }
+                    auto uuid = ReadString(*map, "uuid");
+                    if (!uuid) {
+                        throw InvalidArgument("A gatt characteristic needs a uuid");
+                    }
+                    int bits = 0;
+                    auto properties = map->find(EncodableValue("properties"));
+                    if (properties != map->end()) {
+                        // Not named `small`: windows.h typedefs that to char.
+                        if (const auto* bits32 =
+                            std::get_if<std::int32_t>(&properties->second)) {
+                            bits = *bits32;
+                        }
+                        else if (const auto* bits64 =
+                            std::get_if<std::int64_t>(&properties->second)) {
+                            bits = static_cast<int>(*bits64);
+                        }
+                    }
+                    characteristics.push_back(GattCharacteristicRequest{
+                        ParseServiceUuid(*uuid).guid,
+                        bits,
+                    });
+                }
+
+                request = GattRequest{
+                    ParseServiceUuid(*service_uuid).guid,
+                    std::move(characteristics),
+                };
             }
-            else if (IsAdvertising()) {
-                PublishState(PeripheralState::Advertising);
+
+            auto advertisement = ParseAdvertisement(*arguments, request.has_value());
+
+            // The payload of a publisher that is on air cannot be swapped out
+            // under it, so a running one is stopped and replaced. Its handler
+            // goes first, or its Stopped would report over the new one.
+            if (bluetoothLEPublisher) {
+                auto status = bluetoothLEPublisher.Status();
+                if (status == BluetoothLEAdvertisementPublisherStatus::Started ||
+                    status == BluetoothLEAdvertisementPublisherStatus::Waiting) {
+                    bluetoothLEPublisher.StatusChanged(bluetoothLEPublisherStatusChangedToken);
+                    bluetoothLEPublisher.Stop();
+                    bluetoothLEPublisher = nullptr;
+                    bluetoothLEPublisherStatusChangedToken = {};
+                    replaced = true;
+                }
+            }
+            if (!bluetoothLEPublisher) {
+                bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
+                bluetoothLEPublisherStatusChangedToken = bluetoothLEPublisher.StatusChanged(
+                    { this, &FlutterBlePeripheralPlugin::BluetoothLEPublisher_StatusChanged });
+            }
+            ApplyAdvertisement(advertisement, *arguments);
+            advertisement_has_payload_ = advertisement.HasPayload();
+            gatt_request_ = std::move(request);
+            if (gatt_build_) {
+                gatt_build_->superseded = true;
+                gatt_build_.reset();
+            }
+
+            // Nothing can be served while the radio is down; the service comes
+            // up with the held advertisement once it is back.
+            if (gatt_request_ && bluetoothRadio &&
+                bluetoothRadio.State() == RadioState::On) {
+                auto shared = std::make_shared<
+                    std::unique_ptr<flutter::MethodResult<EncodableValue>>>(std::move(result));
+                StartGattServerAndAdvertise(shared);
+                return;
+            }
+
+            StopGattServer();
+            auto state = StartAdvertising();
+            AnswerStart(
+                std::make_shared<std::unique_ptr<flutter::MethodResult<EncodableValue>>>(
+                    std::move(result)),
+                state);
+        }
+        catch (const InvalidArgument& error) {
+            result->Error("invalid_arguments", error.what());
+        }
+        catch (...) {
+            gatt_request_.reset();
+            if (replaced && !gatt_advertising_) PublishState(PeripheralState::Idle);
+            result->Error("start_failed", "Failed to start advertising");
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::HandleStop(
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        try {
+            AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                waiting.Error("start_cancelled", "Stopped before the advertisement started");
+            });
+            advertisement_pending_ = false;
+            advertisement_token_++;
+            gatt_request_.reset();
+            gatt_build_.reset();
+            if (bluetoothLEPublisher) {
+                bluetoothLEPublisher.Advertisement().ManufacturerData().Clear();
+                bluetoothLEPublisher.Advertisement().ServiceUuids().Clear();
+                bluetoothLEPublisher.Advertisement().DataSections().Clear();
+                bluetoothLEPublisher.Advertisement().LocalName(L"");
+                bluetoothLEPublisher.Stop();
+            }
+            StopGattServer();
+            if (!advertisement_has_payload_) {
+                // Nothing was on the publisher to report its own stop. Idle
+                // with the radio on, and whatever the radio says otherwise.
+                PublishState(CurrentState());
+            }
+            advertisement_has_payload_ = false;
+            result->Success(static_cast<int>(BluetoothPeripheralState::Ready));
+        }
+        catch (...) {
+            result->Error("stop_failed", "Failed to stop advertising");
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TrackSession(GattSession session) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            if (!session) co_return;
+            auto id = session.DeviceId().Id();
+            co_await ui_thread;
+            if (!lifetime->load() || tracked_sessions_.count(id)) co_return;
+
+            // A central that only writes, or exchanges its MTU after it
+            // subscribed, is only heard about through its session.
+            TrackedSession tracked;
+            tracked.session = session;
+            tracked.pdu_token = session.MaxPduSizeChanged(
+                [this, lifetime](GattSession const& sender, IInspectable const&) {
+                    if (!lifetime->load()) return;
+                    PublishMtuAsync(static_cast<int>(sender.MaxPduSize()));
+                });
+            tracked.status_token = session.SessionStatusChanged(
+                [this, lifetime, id](GattSession const&, GattSessionStatusChangedEventArgs const& args) {
+                    if (!lifetime->load() || args.Status() != GattSessionStatus::Closed) return;
+                    ForgetSessionAsync(id);
+                });
+            tracked_sessions_.emplace(id, tracked);
+            // Windows reports the PDU size, which is the ATT MTU Dart reports.
+            if (mtu_changed_sink_) {
+                mtu_changed_sink_->Success(EncodableValue(static_cast<int>(session.MaxPduSize())));
             }
         }
-        // Windows reports the payload size; Dart reports the MTU, which is three
-        // bytes larger for the ATT header, matching what Android sends.
-        if (mtu > 0 && mtu_changed_sink_) {
-            mtu_changed_sink_->Success(EncodableValue(mtu + 3));
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::PublishMtuAsync(int mtu) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await ui_thread;
+            if (lifetime->load() && mtu_changed_sink_) {
+                mtu_changed_sink_->Success(EncodableValue(mtu));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::ForgetSessionAsync(winrt::hstring id) {
+        auto lifetime = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await ui_thread;
+            if (!lifetime->load()) co_return;
+            auto it = tracked_sessions_.find(id);
+            if (it == tracked_sessions_.end()) co_return;
+            auto tracked = it->second;
+            tracked_sessions_.erase(it);
+            tracked.session.MaxPduSizeChanged(tracked.pdu_token);
+            tracked.session.SessionStatusChanged(tracked.status_token);
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::ForgetSessions() {
+        auto sessions = std::move(tracked_sessions_);
+        tracked_sessions_.clear();
+        for (auto& [_, tracked] : sessions) {
+            try {
+                tracked.session.MaxPduSizeChanged(tracked.pdu_token);
+                tracked.session.SessionStatusChanged(tracked.status_token);
+            }
+            catch (...) {
+                // Already closed.
+            }
         }
     }
 
@@ -915,125 +1312,34 @@ namespace flutter_ble_peripheral {
         const flutter::MethodCall<flutter::EncodableValue>& method_call,
         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (method_call.method_name().compare("start") == 0) {
-            try {
-                if (!bluetoothLEPublisher) {
-                    bluetoothLEPublisher = BluetoothLEAdvertisementPublisher();
-                    bluetoothLEPublisherStatusChangedToken = bluetoothLEPublisher.StatusChanged(
-                        { this, &FlutterBlePeripheralPlugin::BluetoothLEPublisher_StatusChanged });
-                }
-
-                const auto* arguments = std::get_if<EncodableMap>(method_call.arguments());
-                if (!arguments) {
-                    result->Error("invalid_arguments", "Arguments are not a map");
-                    return;
-                }
-
-                // A Windows GATT service advertises itself, separately from the
-                // publisher, and that is also what makes the peripheral
-                // connectable and puts the service uuid on air. The uuids are
-                // parsed here rather than where the service is built, since that
-                // runs as a coroutine, where a throw would take the process down
-                // instead of reaching Dart.
-                gatt_request_.reset();
-                if (auto service_uuid = ReadString(*arguments, "gattServiceUuid")) {
-                    auto entry = arguments->find(EncodableValue("gattCharacteristics"));
-                    const flutter::EncodableList* list = entry == arguments->end()
-                        ? nullptr
-                        : std::get_if<flutter::EncodableList>(&entry->second);
-                    if (!list || list->empty()) {
-                        throw InvalidArgument("gattServiceUuid needs gattCharacteristics");
-                    }
-
-                    std::vector<GattCharacteristicRequest> characteristics;
-                    for (const auto& value : *list) {
-                        const auto* map = std::get_if<EncodableMap>(&value);
-                        if (!map) {
-                            throw InvalidArgument("A gatt characteristic must be a map");
-                        }
-                        auto uuid = ReadString(*map, "uuid");
-                        if (!uuid) {
-                            throw InvalidArgument("A gatt characteristic needs a uuid");
-                        }
-                        int bits = 0;
-                        auto properties = map->find(EncodableValue("properties"));
-                        if (properties != map->end()) {
-                            // Not named `small`: windows.h typedefs that to char.
-                            if (const auto* bits32 =
-                                std::get_if<std::int32_t>(&properties->second)) {
-                                bits = *bits32;
-                            }
-                            else if (const auto* bits64 =
-                                std::get_if<std::int64_t>(&properties->second)) {
-                                bits = static_cast<int>(*bits64);
-                            }
-                        }
-                        characteristics.push_back(GattCharacteristicRequest{
-                            ParseServiceUuid(*uuid).guid,
-                            bits,
-                        });
-                    }
-
-                    gatt_request_ = GattRequest{
-                        ParseServiceUuid(*service_uuid).guid,
-                        std::move(characteristics),
-                    };
-                }
-
-                advertisement_has_payload_ =
-                    BuildAdvertisement(*arguments, gatt_request_.has_value());
-
-                // Nothing can be served while the radio is down; the service comes
-                // up with the held advertisement once it is back.
-                if (gatt_request_ && bluetoothRadio &&
-                    bluetoothRadio.State() == RadioState::On) {
-                    auto shared = std::make_shared<
-                        std::unique_ptr<flutter::MethodResult<EncodableValue>>>(std::move(result));
-                    StartGattServerAndAdvertise(shared);
-                    return;
-                }
-
-                StopGattServer();
-                result->Success(static_cast<int>(StartAdvertising()));
-            }
-            catch (const InvalidArgument& error) {
-                gatt_request_.reset();
-                result->Error("invalid_arguments", error.what());
-            }
-            catch (...) {
-                gatt_request_.reset();
-                result->Error("start_failed", "Failed to start advertising");
-            }
+            // Held until the radio has been looked up, the way isSupported is: a
+            // start before that would read no radio and answer unsupported.
+            // Copied, since the call is gone by the time the lookup ends.
+            auto arguments = method_call.arguments() ? *method_call.arguments() : EncodableValue();
+            WhenRadioReady([this, arguments,
+                            shared = std::make_shared<decltype(result)>(std::move(result))]() {
+                HandleStart(arguments, std::move(*shared));
+            });
         }
         else if (method_call.method_name().compare("stop") == 0) {
-            try {
-                advertisement_pending_ = false;
-                advertisement_token_++;
-                gatt_request_.reset();
-                if (bluetoothLEPublisher) {
-                    bluetoothLEPublisher.Advertisement().ManufacturerData().Clear();
-                    bluetoothLEPublisher.Advertisement().ServiceUuids().Clear();
-                    bluetoothLEPublisher.Advertisement().DataSections().Clear();
-                    bluetoothLEPublisher.Advertisement().LocalName(L"");
-                    bluetoothLEPublisher.Stop();
-                }
-                StopGattServer();
-                if (!advertisement_has_payload_) {
-                    // Nothing was on the publisher to report its own stop.
-                    PublishState(PeripheralState::Idle);
-                }
-                advertisement_has_payload_ = false;
-                result->Success(static_cast<int>(BluetoothPeripheralState::Ready));
-            }
-            catch (...) {
-                result->Error("stop_failed", "Failed to stop advertising");
-            }
+            // Queued behind a start still waiting on the radio, so the two keep
+            // their order.
+            WhenRadioReady([this, shared = std::make_shared<decltype(result)>(std::move(result))]() {
+                HandleStop(std::move(*shared));
+            });
         } else if (method_call.method_name().compare("isAdvertising") == 0) {
             result->Success(IsAdvertising());
         }
         else if (method_call.method_name().compare("isSupported") == 0) {
             WhenRadioReady([this, shared = std::shared_ptr(std::move(result))]() {
-                bool supported = bluetoothRadio != nullptr &&
-                    bluetoothRadio.State() != RadioState::Disabled;
+                bool supported = false;
+                try {
+                    supported = bluetoothRadio != nullptr &&
+                        bluetoothRadio.State() != RadioState::Disabled;
+                }
+                catch (...) {
+                    // The radio went away between finding it and reading it.
+                }
                 shared->Success(supported);
             });
             return;
@@ -1128,10 +1434,36 @@ namespace flutter_ble_peripheral {
                     return;
                 }
 
-                if (entry->characteristic.SubscribedClients().Size() == 0) {
+                // The subscribers are gone with the radio when these throw, which
+                // is reported as nobody listening.
+                size_t subscribers = 0;
+                size_t limit = 0;
+                try {
+                    auto clients = entry->characteristic.SubscribedClients();
+                    subscribers = clients.Size();
+                    for (auto const& client : clients) {
+                        auto size = static_cast<size_t>(client.MaxNotificationSize());
+                        if (limit == 0 || size < limit) limit = size;
+                    }
+                }
+                catch (...) {
+                    subscribers = 0;
+                }
+                if (subscribers == 0) {
                     result->Error(
                         "SEND_FAILED",
                         "No central is subscribed to that characteristic");
+                    return;
+                }
+                // Windows would cut a longer payload short for the central that
+                // takes the least, so it is refused instead, as Android and
+                // Apple refuse it.
+                if (bytes->size() > limit) {
+                    result->Error(
+                        "SEND_FAILED",
+                        "The payload is " + std::to_string(bytes->size()) +
+                            " bytes, more than the " + std::to_string(limit) +
+                            " a subscribed central takes");
                     return;
                 }
 
@@ -1142,10 +1474,14 @@ namespace flutter_ble_peripheral {
             try {
                 DataWriter writer;
                 writer.WriteBytes(*bytes);
+                // Detached before the result is moved, so a throw here still
+                // has the result to answer.
+                auto value = writer.DetachBuffer();
                 // Windows queues this itself, so there is no backpressure to
                 // handle the way Android and Apple need it.
-                target.NotifyValueAsync(writer.DetachBuffer());
-                result->Success();
+                SendDataAsync(target, value,
+                    std::make_shared<std::unique_ptr<flutter::MethodResult<EncodableValue>>>(
+                        std::move(result)));
             }
             catch (...) {
                 result->Error("SEND_FAILED", "Failed to notify the subscribed centrals");
@@ -1235,15 +1571,61 @@ namespace flutter_ble_peripheral {
         }
     }
 
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::SendDataAsync(
+        GattLocalCharacteristic characteristic, IBuffer value,
+        std::shared_ptr<std::unique_ptr<flutter::MethodResult<EncodableValue>>> result) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        // Answered once every subscribed central has taken the notification or
+        // failed to, rather than as soon as it was queued.
+        size_t failed = 0;
+        size_t sent = 0;
+        bool threw = false;
+        try {
+            auto results = co_await characteristic.NotifyValueAsync(value);
+            for (auto const& client_result : results) {
+                sent++;
+                if (client_result.Status() != GattCommunicationStatus::Success) failed++;
+            }
+        }
+        catch (...) {
+            threw = true;
+        }
+
+        try {
+            co_await ui_thread;
+            if (!*alive || !*result) co_return;
+            if (threw) {
+                (*result)->Error("SEND_FAILED", "Failed to notify the subscribed centrals");
+            }
+            else if (failed > 0) {
+                (*result)->Error("SEND_FAILED",
+                    std::to_string(failed) + " of " + std::to_string(sent) +
+                        " subscribed centrals did not take the notification");
+            }
+            else {
+                (*result)->Success();
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
     winrt::fire_and_forget FlutterBlePeripheralPlugin::BluetoothLEPublisher_StatusChanged(
         BluetoothLEAdvertisementPublisher sender,
         BluetoothLEAdvertisementPublisherStatusChangedEventArgs args)
     {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
         auto peripheralState = PeripheralState::Unknown;
+        auto status = BluetoothLEAdvertisementPublisherStatus::Created;
+        auto error = BluetoothError::Success;
 
         try {
-            switch (args.Status()) {
+            status = args.Status();
+            error = args.Error();
+            switch (status) {
                 case BluetoothLEAdvertisementPublisherStatus::Created:
                 case BluetoothLEAdvertisementPublisherStatus::Waiting:
                 case BluetoothLEAdvertisementPublisherStatus::Stopping:
@@ -1288,10 +1670,111 @@ namespace flutter_ble_peripheral {
             peripheralState = PeripheralState::Unknown;
         }
 
-        // Switch back to UI thread before sending to Flutter
-        co_await ui_thread_;
-        if (!*alive) co_return;
-        PublishState(peripheralState);
+        try {
+            // Switch back to UI thread before sending to Flutter
+            co_await ui_thread;
+            if (!*alive) co_return;
+            // A publisher that was replaced can still have a status in flight.
+            if (sender != bluetoothLEPublisher) co_return;
+            // The advertisement ending, at its timeout for one, leaves a
+            // subscribed central connected to the service.
+            bool keep_connected = false;
+            if (peripheralState == PeripheralState::Idle) {
+                std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                keep_connected = AnySubscribed();
+            }
+            if (!keep_connected) PublishState(peripheralState);
+
+            if (status == BluetoothLEAdvertisementPublisherStatus::Started) {
+                AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                    waiting.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+                });
+            }
+            else if (status == BluetoothLEAdvertisementPublisherStatus::Aborted) {
+                bool answered = AnswerWaitingStart(
+                    [error](flutter::MethodResult<EncodableValue>& waiting) {
+                        waiting.Error("start_failed",
+                            "Windows refused the advertisement: " + DescribeBluetoothError(error));
+                    });
+                // Torn down the same as a start that timed out, so the service
+                // and the advertise timeout do not outlive the failed start.
+                if (answered) {
+                    advertisement_token_++;
+                    gatt_request_.reset();
+                    StopGattServer();
+                }
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    void FlutterBlePeripheralPlugin::AnswerStart(
+        SharedResult result, BluetoothPeripheralState state) {
+        if (!result || !*result) return;
+        // Only the publisher says whether Windows took the advertisement; held
+        // back, or with the GATT service as the one thing on air, there is
+        // nothing more to wait for.
+        if (state != BluetoothPeripheralState::Ready || !advertisement_has_payload_) {
+            (*result)->Success(static_cast<int>(state));
+            result->reset();
+            return;
+        }
+        // A start still waiting was replaced by this one, which answers for it.
+        AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+            waiting.Success(static_cast<int>(BluetoothPeripheralState::Ready));
+        });
+        waiting_start_ = std::move(result);
+        TimeOutWaitingStart(++waiting_start_id_);
+    }
+
+    bool FlutterBlePeripheralPlugin::AnswerWaitingStart(
+        const std::function<void(flutter::MethodResult<EncodableValue>&)>& answer) {
+        auto waiting = std::move(waiting_start_);
+        waiting_start_ = nullptr;
+        if (!waiting || !*waiting) return false;
+        answer(**waiting);
+        waiting->reset();
+        return true;
+    }
+
+    winrt::fire_and_forget FlutterBlePeripheralPlugin::TimeOutWaitingStart(uint32_t id) {
+        auto alive = alive_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await winrt::resume_after(kStartTimeout);
+            co_await ui_thread;
+            if (!*alive || id != waiting_start_id_ || !waiting_start_) co_return;
+
+            AnswerWaitingStart([](flutter::MethodResult<EncodableValue>& waiting) {
+                waiting.Error("ADVERTISE_TIMEOUT",
+                    "Windows did not report the advertisement started within 3000 ms");
+            });
+            // Not left trying on its own after start() gave up on it. The
+            // publisher reports the stop, which moves the state back to idle.
+            advertisement_token_++;
+            gatt_request_.reset();
+            StopGattServer();
+            if (bluetoothLEPublisher) bluetoothLEPublisher.Stop();
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
+    }
+
+    std::string FlutterBlePeripheralPlugin::DescribeBluetoothError(BluetoothError error) {
+        switch (error) {
+            case BluetoothError::RadioNotAvailable: return "the radio is not available";
+            case BluetoothError::ResourceInUse: return "the radio is in use by something else";
+            case BluetoothError::DeviceNotConnected: return "the device is not connected";
+            case BluetoothError::NotSupported: return "not supported by this adapter";
+            case BluetoothError::DisabledByPolicy: return "disabled by policy";
+            case BluetoothError::DisabledByUser: return "disabled by the user";
+            case BluetoothError::ConsentRequired: return "consent is required";
+            case BluetoothError::TransportNotSupported: return "the transport is not supported";
+            default: return "error " + std::to_string(static_cast<int>(error));
+        }
     }
 
     void FlutterBlePeripheralPlugin::PublishState(PeripheralState state) {
@@ -1377,8 +1860,14 @@ namespace flutter_ble_peripheral {
     winrt::fire_and_forget FlutterBlePeripheralPlugin::StopAfterTimeout(
         std::chrono::milliseconds timeout, uint32_t token) {
         auto alive = alive_;
-        co_await winrt::resume_after(timeout);
-        co_await ui_thread_;
+        auto ui_thread = ui_thread_;
+        try {
+            co_await winrt::resume_after(timeout);
+            co_await ui_thread;
+        }
+        catch (...) {
+            co_return;
+        }
         if (!*alive || token != advertisement_token_) co_return;
 
         try {
@@ -1394,7 +1883,13 @@ namespace flutter_ble_peripheral {
             if (gatt_provider_ && gatt_advertising_) {
                 gatt_provider_.StopAdvertising();
                 gatt_advertising_ = false;
-                if (!advertisement_has_payload_) {
+                bool any_subscribed = false;
+                {
+                    std::lock_guard<std::mutex> guard(gatt_characteristics_mutex_);
+                    any_subscribed = AnySubscribed();
+                }
+                // A central still subscribed stays connected to the service.
+                if (!advertisement_has_payload_ && !any_subscribed) {
                     PublishState(PeripheralState::Idle);
                 }
             }
@@ -1436,6 +1931,7 @@ namespace flutter_ble_peripheral {
         std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result)
     {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
         bool success = false;
 
         try {
@@ -1451,19 +1947,24 @@ namespace flutter_ble_peripheral {
             success = false;
         }
 
-        // Switch back to UI thread before returning result
-        co_await ui_thread_;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(success));
+        try {
+            // Switch back to UI thread before returning result
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(success));
+            }
         }
-
+        catch (...) {
+            // An exception leaving here would take the process with it.
+        }
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::IsExtendedAdvertisingSupportedAsync(
         std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result)
     {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
         bool supported = false;
 
         try {
@@ -1475,41 +1976,54 @@ namespace flutter_ble_peripheral {
             supported = false;
         }
 
-        co_await ui_thread_;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(supported));
+        try {
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(supported));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 
     // Whether location access is allowed, read from the consent store Settings
-    // writes it to. The per-user value wins; the machine value is the fallback for
-    // a user who has never been asked.
+    // writes it to. Three switches have to agree: "Location for this device"
+    // (the machine value), "Let apps access your location" (the user value) and
+    // "Let desktop apps access your location" (the user's NonPackaged value),
+    // which is the one that governs an unpackaged app such as a Flutter one.
+    // Any of them set to Deny blocks location.
     bool FlutterBlePeripheralPlugin::HasLocationConsent() const {
         constexpr auto path =
             L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+        constexpr auto non_packaged_path =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location\\NonPackaged";
 
-        for (auto root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
-            HKEY key;
-            if (RegOpenKeyExW(root, path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-                continue;
-            }
+        bool allowed = false;
+        const std::pair<HKEY, const wchar_t*> switches[] = {
+            { HKEY_LOCAL_MACHINE, path },
+            { HKEY_CURRENT_USER, path },
+            { HKEY_CURRENT_USER, non_packaged_path },
+        };
+        for (const auto& [root, subkey] : switches) {
             wchar_t value[16] = {};
             DWORD size = sizeof(value);
-            DWORD type = 0;
-            auto read = RegQueryValueExW(key, L"Value", nullptr, &type, (LPBYTE)value, &size);
-            RegCloseKey(key);
-            if (read == ERROR_SUCCESS && type == REG_SZ) {
-                return _wcsicmp(value, L"Allow") == 0;
+            if (RegGetValueW(root, subkey, L"Value", RRF_RT_REG_SZ, nullptr, value, &size) !=
+                ERROR_SUCCESS) {
+                continue;
             }
+            if (_wcsicmp(value, L"Deny") == 0) return false;
+            if (_wcsicmp(value, L"Allow") == 0) allowed = true;
         }
-        return false;
+        return allowed;
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::RequestLocationPermissionAsync(
         std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result)
     {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
         bool granted = false;
 
         try {
@@ -1521,15 +2035,21 @@ namespace flutter_ble_peripheral {
             granted = false;
         }
 
-        co_await ui_thread_;
-        if (!*alive) co_return;
-        if (*result) {
-            (*result)->Success(flutter::EncodableValue(granted));
+        try {
+            co_await ui_thread;
+            if (!*alive) co_return;
+            if (*result) {
+                (*result)->Success(flutter::EncodableValue(granted));
+            }
+        }
+        catch (...) {
+            // An exception leaving here would take the process with it.
         }
     }
 
     winrt::fire_and_forget FlutterBlePeripheralPlugin::OnRadioStateChanged(Radio sender, IInspectable args) {
         auto alive = alive_;
+        auto ui_thread = ui_thread_;
         try {
             auto radioState = RadioState::Unknown;
             try {
@@ -1539,13 +2059,22 @@ namespace flutter_ble_peripheral {
                 radioState = RadioState::Unknown;
             }
 
-            co_await ui_thread_;
+            co_await ui_thread;
             if (!*alive) co_return;
 
-            // A radio going down takes the service advertisement with it, which
-            // the provider does not report.
+            // A radio going down takes the service and its centrals with it,
+            // which the provider does not report, so the service is dropped here
+            // the way Android and Apple drop theirs. A start held back while the
+            // radio is off keeps its request and builds it again.
             if (radioState != RadioState::On) {
-                gatt_advertising_ = false;
+                // A service still being built goes down with the radio too, and
+                // is built again with the held advertisement once it is back.
+                if (gatt_build_ && gatt_request_) {
+                    gatt_build_->held = true;
+                    gatt_build_.reset();
+                    advertisement_pending_ = true;
+                }
+                StopGattServer();
             }
 
             if (!StartPendingAdvertisement()) {
