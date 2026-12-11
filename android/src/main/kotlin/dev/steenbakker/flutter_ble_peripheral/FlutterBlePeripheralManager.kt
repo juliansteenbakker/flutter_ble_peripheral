@@ -515,15 +515,16 @@ class FlutterBlePeripheralManager(
         val (uuid, next) = queue.removeFirstOrNull() ?: return
         val characteristic = servedCharacteristics[uuid] ?: return drainNotifyQueue(device)
 
+        val confirm = gattServerCallback?.wantsIndication(device, uuid) == true
         notifyInFlight.add(device.address)
         try {
             val sent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(device, characteristic, false, next) == BluetoothStatusCodes.SUCCESS
+                server.notifyCharacteristicChanged(device, characteristic, confirm, next) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 characteristic.value = next
                 @Suppress("DEPRECATION")
-                server.notifyCharacteristicChanged(device, characteristic, false)
+                server.notifyCharacteristicChanged(device, characteristic, confirm)
             }
             if (!sent) {
                 // Nothing will acknowledge a notification that was never sent.
