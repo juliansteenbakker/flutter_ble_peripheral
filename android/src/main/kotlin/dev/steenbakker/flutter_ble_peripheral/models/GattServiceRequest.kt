@@ -96,6 +96,9 @@ enum class SendResult {
     /** No characteristic was named, and the service notifies on several. */
     AmbiguousCharacteristic,
 
+    /** The payload is longer than a subscribed central's MTU allows. */
+    TooLarge,
+
     /** Nobody is subscribed to the characteristic, so nothing can be sent. */
     NotSubscribed,
 }
