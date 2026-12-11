@@ -270,6 +270,27 @@ namespace flutter_ble_peripheral {
         // arms the timeout, the GATT service being what is on air.
         BluetoothPeripheralState StartAdvertising();
 
+        using SharedResult =
+            std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>;
+
+        // Answers a start once StartAdvertising has run: straight away, unless
+        // the publisher was started, which is answered once it reports Started
+        // or Aborted, or after kStartTimeout, the way Android and Apple wait.
+        void AnswerStart(SharedResult result, BluetoothPeripheralState state);
+
+        // Answers the start waiting on the publisher, if there is one, and
+        // reports whether there was.
+        bool AnswerWaitingStart(
+            const std::function<void(flutter::MethodResult<flutter::EncodableValue>&)>& answer);
+        winrt::fire_and_forget TimeOutWaitingStart(uint32_t id);
+        static std::string DescribeBluetoothError(BluetoothError error);
+
+        static constexpr std::chrono::milliseconds kStartTimeout{ 3000 };
+
+        // The start waiting on the publisher, and which wait its timeout is for.
+        SharedResult waiting_start_;
+        uint32_t waiting_start_id_ = 0;
+
         PeripheralState peripheral_state_{ PeripheralState::Unknown };
 
         // Set when start() is called before the radio is up, so that the
