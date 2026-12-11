@@ -73,6 +73,12 @@ namespace flutter_ble_peripheral {
             const flutter::MethodCall<flutter::EncodableValue>& method_call,
             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
+        // Serve start and stop once the radio has been looked up.
+        void HandleStart(
+            const EncodableValue& call_arguments,
+            std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+        void HandleStop(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
         // Builds the advertisement payload from the arguments Dart sent, and
         // reports whether the publisher ended up with anything to carry. It can
         // come out empty only when a GATT service is served alongside it, which
