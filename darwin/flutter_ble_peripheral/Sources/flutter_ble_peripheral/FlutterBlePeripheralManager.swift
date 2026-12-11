@@ -69,6 +69,10 @@ class FlutterBlePeripheralManager: NSObject {
     /// The characteristics being served, by uuid.
     var servedCharacteristics: [CBUUID: CBMutableCharacteristic] = [:]
 
+    /// Whether the served service came back from a background relaunch rather
+    /// than from this process.
+    var servedFromRestore = false
+
     /// The uuids `sendData` can deliver on.
     var notifyingUuids: Set<CBUUID> = []
 
@@ -183,7 +187,7 @@ class FlutterBlePeripheralManager: NSObject {
      and the payload is dropped; the queue is drained again from
      `peripheralManagerIsReadyToUpdateSubscribers`.
      */
-    private var notifyQueues: [CBUUID: [Data]] = [:]
+    var notifyQueues: [CBUUID: [Data]] = [:]
 
     /// The last payload `sendData` was given per characteristic, returned to a
     /// central that reads that one.
@@ -443,10 +447,18 @@ class FlutterBlePeripheralManager: NSObject {
         let serviceUuid = request.serviceUuid
 
         // A restored service is already being served, and adding the same layout a
-        // second time fails, so it is left alone. A different layout replaces it.
+        // second time fails, so it is left alone. A different layout replaces it,
+        // and so does the same uuids with other properties.
         if let existing = currentService {
             let sameLayout = serviceUuid == existing.uuid
                 && Set(request.characteristics.map(\.uuid)) == Set(servedCharacteristics.keys)
+                && request.characteristics.allSatisfy { wanted in
+                    guard let served = servedCharacteristics[wanted.uuid] else { return false }
+                    // Core Bluetooth is not documented to give permissions back on a
+                    // restore, so a restored service is not replaced over them.
+                    return served.properties == wanted.coreProperties
+                        && (servedFromRestore || served.permissions == wanted.corePermissions)
+                }
             if sameLayout {
                 print("[flutter_ble_peripheral] GATT service \(serviceUuid) is already served")
                 return
@@ -454,9 +466,8 @@ class FlutterBlePeripheralManager: NSObject {
             peripheralManager.remove(existing)
         }
 
-        servedCharacteristics = [:]
-        notifyingUuids = []
-        writableUuids = []
+        // The old service's subscribers and queued payloads do not carry over.
+        clearServedState()
 
         var characteristics: [CBMutableCharacteristic] = []
         for wanted in request.characteristics {
@@ -615,8 +626,29 @@ class FlutterBlePeripheralManager: NSObject {
      when the radio comes back.
      */
     func resetAfterPowerLoss() {
-        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
         clearServedState()
+        print("[flutter_ble_peripheral] Bluetooth went down, cleared the served service")
+    }
+
+    /**
+     Forgets the served service and its centrals.
+
+     Dart is told each subscription has ended here, since an unsubscribe Core
+     Bluetooth reports afterwards is for a characteristic no longer served,
+     and is ignored.
+     */
+    func clearServedState() {
+        let wasSubscribed = subscriptions.filter { !$0.value.isEmpty }.map(\.key)
+
+        currentService = nil
+        servedFromRestore = false
+        servedCharacteristics.removeAll()
+        notifyingUuids.removeAll()
+        writableUuids.removeAll()
+        subscriptions.removeAll()
+        connectedCentrals.removeAll()
+        notifyQueues.removeAll()
+        lastSentValues.removeAll()
 
         for uuid in wasSubscribed {
             subscriptionChangedHandler?.publish(
@@ -625,19 +657,6 @@ class FlutterBlePeripheralManager: NSObject {
                 anySubscribed: false
             )
         }
-
-        print("[flutter_ble_peripheral] Bluetooth went down, cleared the served service")
-    }
-
-    private func clearServedState() {
-        currentService = nil
-        servedCharacteristics.removeAll()
-        notifyingUuids.removeAll()
-        writableUuids.removeAll()
-        subscriptions.removeAll()
-        connectedCentrals.removeAll()
-        notifyQueues.removeAll()
-        lastSentValues.removeAll()
     }
 
     /**
@@ -823,6 +842,7 @@ class FlutterBlePeripheralManager: NSObject {
 
         guard let service = services.first else { return }
         currentService = service
+        servedFromRestore = true
 
         // The layout comes back with the service, so what each characteristic
         // allows is read off its own properties rather than from Dart, which has
