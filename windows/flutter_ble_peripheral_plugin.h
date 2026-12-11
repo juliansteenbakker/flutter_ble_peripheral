@@ -168,6 +168,13 @@ namespace flutter_ble_peripheral {
         winrt::fire_and_forget StartGattServerAndAdvertise(
             std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
 
+        // Gives up on a GATT build Windows has not finished after
+        // kGattBuildTimeout, unless `settled` says the build already answered.
+        winrt::fire_and_forget TimeOutGattBuild(
+            uint32_t token, std::shared_ptr<bool> settled,
+            std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
+        static constexpr std::chrono::milliseconds kGattBuildTimeout{ 3000 };
+
         // Whether anything is on air, from either the publisher or the service.
         bool IsAdvertising() const;
 
