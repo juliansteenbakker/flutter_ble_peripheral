@@ -168,12 +168,27 @@ namespace flutter_ble_peripheral {
         winrt::fire_and_forget StartGattServerAndAdvertise(
             std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
 
+        // Why a build still in flight lost its token, when it was not a stop.
+        struct GattBuild {
+            // A newer start took over and answers its own caller.
+            bool superseded = false;
+            // The radio went off; the build is redone once it is back.
+            bool held = false;
+        };
+        // The build in flight, if any. UI thread.
+        std::shared_ptr<GattBuild> gatt_build_;
+
         // Gives up on a GATT build Windows has not finished after
         // kGattBuildTimeout, unless `settled` says the build already answered.
         winrt::fire_and_forget TimeOutGattBuild(
             uint32_t token, std::shared_ptr<bool> settled,
+            std::shared_ptr<GattBuild> build,
             std::shared_ptr<std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>> result);
         static constexpr std::chrono::milliseconds kGattBuildTimeout{ 3000 };
+
+        // Answers a start whose build lost its token before it came up.
+        static void AnswerInterruptedBuild(
+            flutter::MethodResult<flutter::EncodableValue>& answer, const GattBuild& build);
 
         // Whether anything is on air, from either the publisher or the service.
         bool IsAdvertising() const;
