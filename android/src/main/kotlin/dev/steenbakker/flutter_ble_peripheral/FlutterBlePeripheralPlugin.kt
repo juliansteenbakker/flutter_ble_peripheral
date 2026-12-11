@@ -398,6 +398,9 @@ class FlutterBlePeripheralPlugin :
         }
 
         val arguments = call.arguments as Map<*, *>
+        // Read before the running advertisement is stopped, so a request that
+        // cannot be served leaves it alone.
+        val gattService = readGattService(arguments)
 
         // First build main advertise data.
         val advertiseData: AdvertiseData.Builder = AdvertiseData.Builder()
@@ -432,9 +435,6 @@ class FlutterBlePeripheralPlugin :
             }
         }
 
-        // Read before the running advertisement is stopped, so a request that
-        // cannot be served leaves it alone.
-        val gattService = readGattService(arguments)
         if (gattService != null) startResult.awaitService()
 
         // Check if we should use the advertiseSet method instead of advertise
@@ -451,6 +451,32 @@ class FlutterBlePeripheralPlugin :
             (arguments["setscannable"] as Boolean?)?.let { advertiseSettingsSet.setScannable(it) }
             (arguments["setsecondaryPhy"] as Int?)?.let { advertiseSettingsSet.setSecondaryPhy(it) }
             (arguments["settxPowerLevel"] as Int?)?.let { advertiseSettingsSet.setTxPowerLevel(it) }
+            if (gattService != null) {
+                val legacy = arguments["setlegacyMode"] == true
+                // Android rejects an extended advertisement that is connectable and also
+                // anonymous or scannable, and without scanning a scan response is never seen.
+                if (!legacy && arguments["setanonymous"] == true) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service has to be connectable, so it cannot be anonymous")
+                }
+                if (!legacy && advertiseResponseData != null) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service cannot be scannable, so it cannot carry a scan response; put that data in the advertisement itself")
+                }
+                // The Dart parameters default to non-connectable, which would leave the
+                // GATT service unreachable.
+                if (arguments["setconnectable"] != true) {
+                    Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                    advertiseSettingsSet.setConnectable(true)
+                }
+                if (legacy) {
+                    // A connectable legacy advertisement has to be scannable as well.
+                    advertiseSettingsSet.setScannable(true)
+                } else if (arguments["setscannable"] == true) {
+                    Log.i(tag, "Advertising not scannable, since an extended advertisement cannot be both connectable and scannable")
+                    advertiseSettingsSet.setScannable(false)
+                }
+            }
 
             var periodicAdvertiseData: AdvertiseData.Builder? = null
             var periodicAdvertiseDataSettings: PeriodicAdvertisingParameters.Builder? = null
@@ -523,6 +549,12 @@ class FlutterBlePeripheralPlugin :
             (arguments["connectable"] as Boolean?)?.let { advertiseSettings.setConnectable(it) }
             (arguments["timeout"] as Int?)?.let { advertiseSettings.setTimeout(it) }
             (arguments["txPowerLevel"] as Int?)?.let { advertiseSettings.setTxPowerLevel(it) }
+            // The Dart settings default to non-connectable, which would leave the
+            // GATT service unreachable.
+            if (gattService != null && arguments["connectable"] == false) {
+                Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                advertiseSettings.setConnectable(true)
+            }
 
             stopPreviousAdvertisement()
             val callback = PeripheralAdvertisingCallback(startResult, peripheralStateChangedHandler)
