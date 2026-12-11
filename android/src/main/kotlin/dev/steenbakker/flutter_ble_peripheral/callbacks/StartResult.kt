@@ -48,6 +48,17 @@ class StartResult(private val result: MethodChannel.Result) {
         }
     }
 
+    /**
+     * Answer a start a newer one replaced as ready, whatever it was still waiting
+     * on, since the newer start answers its own caller.
+     */
+    fun superseded() = handler.post {
+        if (!answered) {
+            answered = true
+            result.success(PeripheralBluetoothState.Ready.ordinal)
+        }
+    }
+
     /** Send an error unless the call was already answered. */
     fun error(code: String, message: String?, details: Any?) = handler.post {
         if (!answered) {
