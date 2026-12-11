@@ -1022,16 +1022,21 @@ namespace flutter_ble_peripheral {
         // Same as a read: a throw here would end the process.
         try {
             auto uuid = characteristic.Uuid();
-            auto clients = characteristic.SubscribedClients();
+            GattLocalCharacteristic source = characteristic;
+
+            co_await ui_thread;
+            if (!lifetime->load()) co_return;
+
+            // Read once on the UI thread rather than snapshotted when the event was
+            // raised: a subscribe and an unsubscribe close together can reach here
+            // in either order, and the current value is right for both.
+            auto clients = source.SubscribedClients();
             bool subscribed = clients.Size() > 0;
 
             // Each central's MTU is reported from its session.
             for (auto const& client : clients) {
                 TrackSession(client.Session());
             }
-
-            co_await ui_thread;
-            if (!lifetime->load()) co_return;
 
             bool changed = false;
             bool any_subscribed = false;

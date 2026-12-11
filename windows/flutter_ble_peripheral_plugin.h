@@ -232,7 +232,7 @@ namespace flutter_ble_peripheral {
             winrt::Windows::Foundation::IInspectable const& args);
 
         // Follows the MTU of a central's session from the first time it reads,
-        // writes or subscribes. Called off the UI thread.
+        // writes or subscribes. Called from any thread.
         winrt::fire_and_forget TrackSession(GattSession session);
         winrt::fire_and_forget PublishMtuAsync(int mtu);
         winrt::fire_and_forget ForgetSessionAsync(winrt::hstring id);
