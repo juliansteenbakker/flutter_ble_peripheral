@@ -115,6 +115,7 @@ class FlutterBlePeripheralPlugin :
         // Android ends advertising and the GATT server when the adapter turns off
         // and does not resume them, so both are forgotten and a new start begins cleanly.
         if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+            waitingStart()?.success(PeripheralBluetoothState.TurnedOff.ordinal)
             advertisingCallback = null
             advertisingSetCallback = null
             flutterBlePeripheralManager?.closeGattServer()
@@ -140,13 +141,26 @@ class FlutterBlePeripheralPlugin :
         else PeripheralState.unauthorized
     }
 
-    /** Publish the state derived from the adapter and the granted permissions. */
-    private fun publishCurrentState() {
+    /** State derived from the adapter and the granted permissions alone. */
+    private fun availabilityState(): PeripheralState {
         val isBluetoothEnabled = flutterBlePeripheralManager?.isBluetoothEnabled() ?: false
-        peripheralStateChangedHandler.publish(
-            if (isBluetoothEnabled) currentEnabledState()
-            else PeripheralState.poweredOff
-        )
+        return if (isBluetoothEnabled) currentEnabledState()
+        else PeripheralState.poweredOff
+    }
+
+    /**
+     * Publish the state derived from the adapter and the granted permissions.
+     *
+     * Idle only means Bluetooth is usable, so it does not replace advertising
+     * or connected; the advertisement and the centrals are still there.
+     */
+    private fun publishCurrentState() {
+        val state = availabilityState()
+        val current = peripheralStateChangedHandler.state
+        if (state == PeripheralState.idle &&
+            (current == PeripheralState.advertising || current == PeripheralState.connected)
+        ) return
+        peripheralStateChangedHandler.publish(state)
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -182,6 +196,11 @@ class FlutterBlePeripheralPlugin :
         } catch (_: IllegalArgumentException) {
             // Receiver was not registered.
         }
+
+        // Nothing could stop them once the manager is gone: the advertisement would
+        // stay on air and the GATT server would keep serving with no engine behind it.
+        stopPreviousAdvertisement()
+        flutterBlePeripheralManager?.closeGattServer()
 
         methodChannel.setMethodCallHandler(null)
         flutterBlePeripheralManager = null
@@ -230,11 +249,10 @@ class FlutterBlePeripheralPlugin :
         // Without an activity nothing can be asked of the user, but advertising
         // and the GATT server do not need one, so a service whose permissions are
         // already granted starts rather than being turned away.
-        val activity = activityBinding?.activity
-        if (activity == null) {
+        if (activityBinding == null) {
             manager.ensureBluetoothReady(context!!, onReady, onError)
         } else {
-            manager.ensureBluetoothReady(activity, onReady, onError)
+            manager.ensureBluetoothReady({ activityBinding?.activity }, onReady, onError)
         }
     }
 
@@ -364,8 +382,12 @@ class FlutterBlePeripheralPlugin :
      * Only the advertisement: the GATT server and its connected centrals stay.
      * Left running, it would hold one of the controller's few advertising slots
      * until starts fail with ADVERTISE_FAILED_TOO_MANY_ADVERTISERS.
+     *
+     * A start still waiting on Android is answered as ready, since the start that
+     * replaces it answers its own caller. Stopped, Android would never report it.
      */
     private fun stopPreviousAdvertisement() {
+        waitingStart()?.superseded()
         advertisingCallback?.let { flutterBlePeripheralManager?.stopAdvertisement(it) }
         advertisingCallback = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -374,6 +396,10 @@ class FlutterBlePeripheralPlugin :
         advertisingSetCallback = null
     }
 
+    /** The start of the running advertisement; answering it again does nothing. */
+    private fun waitingStart(): StartResult? =
+            advertisingCallback?.result ?: advertisingSetCallback?.result
+
     private fun startAdvertising(call: MethodCall, startResult: StartResult) {
 
         if (call.arguments !is Map<*, *>) {
@@ -381,6 +407,9 @@ class FlutterBlePeripheralPlugin :
         }
 
         val arguments = call.arguments as Map<*, *>
+        // Read before the running advertisement is stopped, so a request that
+        // cannot be served leaves it alone.
+        val gattService = readGattService(arguments)
 
         // First build main advertise data.
         val advertiseData: AdvertiseData.Builder = AdvertiseData.Builder()
@@ -415,6 +444,8 @@ class FlutterBlePeripheralPlugin :
             }
         }
 
+        if (gattService != null) startResult.awaitService()
+
         // Check if we should use the advertiseSet method instead of advertise
         if (arguments["advertiseSet"] as Boolean? == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 
@@ -429,6 +460,32 @@ class FlutterBlePeripheralPlugin :
             (arguments["setscannable"] as Boolean?)?.let { advertiseSettingsSet.setScannable(it) }
             (arguments["setsecondaryPhy"] as Int?)?.let { advertiseSettingsSet.setSecondaryPhy(it) }
             (arguments["settxPowerLevel"] as Int?)?.let { advertiseSettingsSet.setTxPowerLevel(it) }
+            if (gattService != null) {
+                val legacy = arguments["setlegacyMode"] == true
+                // Android rejects an extended advertisement that is connectable and also
+                // anonymous or scannable, and without scanning a scan response is never seen.
+                if (!legacy && arguments["setanonymous"] == true) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service has to be connectable, so it cannot be anonymous")
+                }
+                if (!legacy && advertiseResponseData != null) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service cannot be scannable, so it cannot carry a scan response; put that data in the advertisement itself")
+                }
+                // The Dart parameters default to non-connectable, which would leave the
+                // GATT service unreachable.
+                if (arguments["setconnectable"] != true) {
+                    Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                    advertiseSettingsSet.setConnectable(true)
+                }
+                if (legacy) {
+                    // A connectable legacy advertisement has to be scannable as well.
+                    advertiseSettingsSet.setScannable(true)
+                } else if (arguments["setscannable"] == true) {
+                    Log.i(tag, "Advertising not scannable, since an extended advertisement cannot be both connectable and scannable")
+                    advertiseSettingsSet.setScannable(false)
+                }
+            }
 
             var periodicAdvertiseData: AdvertiseData.Builder? = null
             var periodicAdvertiseDataSettings: PeriodicAdvertisingParameters.Builder? = null
@@ -475,7 +532,18 @@ class FlutterBlePeripheralPlugin :
             val callback = PeripheralAdvertisingSetCallback(startResult, peripheralStateChangedHandler)
 
             flutterBlePeripheralManager!!.startSet(advertiseData.build(), advertiseSettingsSet.build(), advertiseResponseData?.build(), periodicAdvertiseData?.build(), periodicAdvertiseDataSettings?.build(),
-                maxExtendedAdvertisingEvents, duration, callback, readGattService(arguments))
+                maxExtendedAdvertisingEvents, duration, callback, gattService) { error ->
+                if (error == null) {
+                    startResult.serviceAdded()
+                } else {
+                    startResult.error("addService", error, null)
+                    flutterBlePeripheralManager?.stopAdvertisementSet(callback)
+                    if (advertisingSetCallback === callback) {
+                        advertisingSetCallback = null
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }
+            }
             advertisingSetCallback = callback
             // A set Android reports late must not keep advertising unseen.
             startResult.timeoutAfter(START_TIMEOUT_MS) {
@@ -490,15 +558,43 @@ class FlutterBlePeripheralPlugin :
             (arguments["connectable"] as Boolean?)?.let { advertiseSettings.setConnectable(it) }
             (arguments["timeout"] as Int?)?.let { advertiseSettings.setTimeout(it) }
             (arguments["txPowerLevel"] as Int?)?.let { advertiseSettings.setTxPowerLevel(it) }
+            // The Dart settings default to non-connectable, which would leave the
+            // GATT service unreachable.
+            if (gattService != null && arguments["connectable"] == false) {
+                Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                advertiseSettings.setConnectable(true)
+            }
 
             stopPreviousAdvertisement()
             val callback = PeripheralAdvertisingCallback(startResult, peripheralStateChangedHandler)
 
-            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, readGattService(arguments))
+            flutterBlePeripheralManager!!.start(advertiseData.build(), advertiseSettings.build(), advertiseResponseData?.build(), callback, gattService) { error ->
+                if (error == null) {
+                    startResult.serviceAdded()
+                } else {
+                    startResult.error("addService", error, null)
+                    flutterBlePeripheralManager?.stopAdvertisement(callback)
+                    if (advertisingCallback === callback) {
+                        advertisingCallback = null
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }
+            }
             advertisingCallback = callback
             startResult.timeoutAfter(START_TIMEOUT_MS) {
                 flutterBlePeripheralManager?.stopAdvertisement(callback)
                 if (advertisingCallback === callback) advertisingCallback = null
+            }
+            // Android ends a legacy advertisement when its timeout runs out without
+            // calling back, so the state is moved on here.
+            (arguments["timeout"] as Int?)?.takeIf { it > 0 }?.let { timeout ->
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (advertisingCallback !== callback) return@postDelayed
+                    advertisingCallback = null
+                    if (peripheralStateChangedHandler.state == PeripheralState.advertising) {
+                        peripheralStateChangedHandler.publish(PeripheralState.idle)
+                    }
+                }, timeout.toLong())
             }
         }
     }
@@ -507,12 +603,14 @@ class FlutterBlePeripheralPlugin :
      * Stop BLE scan if running.
      */
     private fun handleStop(result: MethodChannel.Result) {
+        waitingStart()?.error("start_cancelled", "Stopped before the advertisement started", null)
         stopPreviousAdvertisement()
         flutterBlePeripheralManager?.closeGattServer()
 
         // stopAdvertising does not call back, so nothing else reports the stop and
         // the state would sit on advertising, the way the Apple side publishes it.
-        peripheralStateChangedHandler.publish(PeripheralState.idle)
+        // Idle only when Bluetooth is still on and permitted.
+        peripheralStateChangedHandler.publish(availabilityState())
 
         safeResult(result) {
             result.success(PeripheralBluetoothState.Ready.ordinal)
@@ -520,10 +618,17 @@ class FlutterBlePeripheralPlugin :
     }
 
     /**
-     * Check if device supports Bluetooth feature.
+     * Whether the device can advertise over BLE.
+     *
+     * The chipset only answers isMultipleAdvertisementSupported while the adapter
+     * is on, and reports false while it is off, so with Bluetooth off the answer
+     * rests on the BLE feature alone rather than calling the device unsupported.
      */
     private fun handleIsSupported(result: MethodChannel.Result) {
-        val isSupported = context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+        val hasBle = context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) == true
+        val adapter = flutterBlePeripheralManager?.mBluetoothManager?.adapter
+        val isSupported = hasBle && adapter != null &&
+                (!adapter.isEnabled || adapter.isMultipleAdvertisementSupported)
         safeResult(result) {
             result.success(isSupported)
         }
@@ -543,11 +648,13 @@ class FlutterBlePeripheralPlugin :
     private fun handleIsSubscribed(call: MethodCall, result: MethodChannel.Result) {
         val manager = flutterBlePeripheralManager
         // A uuid asks about one characteristic; without one the answer covers
-        // every characteristic that can notify.
-        val uuid = (call.arguments as? String)?.let { parseServiceUuid(it) }
+        // every characteristic that can notify. A malformed uuid names nothing
+        // served, so it is not subscribed to.
+        val named = call.arguments as? String
+        val uuid = named?.let { runCatching { parseServiceUuid(it) }.getOrNull() }
         val isSubscribed = when {
             manager == null -> false
-            uuid != null -> manager.hasSubscribedDevices(uuid)
+            named != null -> uuid != null && manager.hasSubscribedDevices(uuid)
             else -> manager.hasSubscribedDevices()
         }
         safeResult(result) {
@@ -594,6 +701,12 @@ class FlutterBlePeripheralPlugin :
                         result.success(bluetoothEnabled)
                     }
                 }
+                return
+            }
+            // Android 13 turned BluetoothAdapter.enable() into a no-op, so without
+            // asking nothing turns the adapter on.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                safeResult(result) { result.success(false) }
                 return
             }
             flutterBlePeripheralManager!!.enableBluetooth(activityBinding!!.activity, null)
@@ -736,7 +849,14 @@ class FlutterBlePeripheralPlugin :
                 return@safeResult
             }
 
-            val uuid = (arguments["characteristicUuid"] as? String)?.let { parseServiceUuid(it) }
+            val uuid = (arguments["characteristicUuid"] as? String)?.let { named ->
+                try {
+                    parseServiceUuid(named)
+                } catch (e: IllegalArgumentException) {
+                    result.error("INVALID_ARGUMENT", "$named is not a characteristic uuid", null)
+                    return@safeResult
+                }
+            }
 
             Log.i(tag, "Trying to send ${data.size} bytes")
             when (flutterBlePeripheralManager!!.sendData(data, uuid)) {
@@ -837,7 +957,9 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        onDetachedFromActivity()
+        // The permission and enable dialogs outlive the configuration change and
+        // answer the recreated activity, so their callers keep waiting.
+        releaseActivity()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -845,13 +967,16 @@ class FlutterBlePeripheralPlugin :
     }
 
     override fun onDetachedFromActivity() {
+        releaseActivity()
+        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
+        flutterBlePeripheralManager?.completeEnableRequest(false)
+    }
+
+    private fun releaseActivity() {
         lifecycleCallbacks?.let {
             activityBinding?.activity?.application?.unregisterActivityLifecycleCallbacks(it)
         }
         lifecycleCallbacks = null
-
-        flutterBlePeripheralManager?.completePermissionRequest(PeripheralBluetoothState.Denied)
-        flutterBlePeripheralManager?.completeEnableRequest(false)
         activityBinding = null
     }
 
