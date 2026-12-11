@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothProfile
 import android.os.Handler
@@ -43,11 +44,11 @@ class GattServerCallback(
 ) : BluetoothGattServerCallback() {
 
     /** The uuids a central may write to. */
-    private val writableUuids: Set<UUID> =
+    private var writableUuids: Set<UUID> =
         characteristics.filter { it.canWrite }.map { it.uuid }.toSet()
 
     /** The uuids a central may subscribe to. */
-    private val notifyingUuids: Set<UUID> =
+    private var notifyingUuids: Set<UUID> =
         characteristics.filter { it.canNotify }.map { it.uuid }.toSet()
 
     private companion object {
@@ -96,6 +97,28 @@ class GattServerCallback(
      */
     var onSubscriptionChanged: (uuid: UUID, subscribed: Boolean, anySubscribed: Boolean) -> Unit =
             { _, _, _ -> }
+
+    /** Called with the service the stack answered for and whether it accepted it. */
+    var onServiceAdded: (service: BluetoothGattService?, success: Boolean) -> Unit = { _, _ -> }
+
+    /**
+     * Switch to the characteristics of a replacement service. Every subscription
+     * ends with the old service, since a central has to discover the new one and
+     * subscribe again.
+     */
+    fun serve(characteristics: List<GattCharacteristicRequest>) {
+        clearSubscriptions()
+        preparedWrites.clear()
+        writableUuids = characteristics.filter { it.canWrite }.map { it.uuid }.toSet()
+        notifyingUuids = characteristics.filter { it.canNotify }.map { it.uuid }.toSet()
+    }
+
+    /** Drop every subscription, reporting each characteristic that had one. */
+    fun clearSubscriptions() {
+        val uuids = subscribedDevices.filterValues { it.isNotEmpty() }.keys.toList()
+        subscribedDevices.clear()
+        uuids.forEach { onSubscriptionChanged(it, false, false) }
+    }
 
     override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
         super.onConnectionStateChange(device, status, newState)
@@ -153,13 +176,14 @@ class GattServerCallback(
      * Without this a rejected service simply never appears, and the peripheral
      * advertises a service uuid it does not actually serve.
      */
-    override fun onServiceAdded(status: Int, service: android.bluetooth.BluetoothGattService?) {
+    override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
         super.onServiceAdded(status, service)
         if (status == BluetoothGatt.GATT_SUCCESS) {
             Log.i(tag, "Serving ${service?.uuid}")
         } else {
             Log.e(tag, "Failed to add service ${service?.uuid}, status $status")
         }
+        onServiceAdded(service, status == BluetoothGatt.GATT_SUCCESS)
     }
 
     override fun onCharacteristicReadRequest(
