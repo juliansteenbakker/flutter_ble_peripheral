@@ -106,7 +106,8 @@ class GattServerCallback(
         if (status != BluetoothGatt.GATT_SUCCESS) {
             Log.w(tag, "onConnectionStateChange with non-success status: $status for device ${device.address}")
             // A link that drops with an error, such as a supervision timeout,
-            // is still gone; only a failed connect leaves nothing to clean up.
+            // is still gone. A failed connect also arrives as a disconnect; it
+            // has nothing to clean up and only publishes the state again.
             if (newState != BluetoothProfile.STATE_DISCONNECTED) return
         }
 
@@ -134,6 +135,7 @@ class GattServerCallback(
                 preparedWrites.keys.filter { it.first == device.address }
                         .forEach { preparedWrites.remove(it) }
                 if (connectedDevices.isEmpty()) {
+                    mtuChangedHandler?.clear()
                     peripheralStateChangedHandler.publish(stateWithoutCentrals())
                 }
             }

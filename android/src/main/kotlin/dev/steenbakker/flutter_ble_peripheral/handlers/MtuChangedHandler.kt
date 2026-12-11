@@ -54,6 +54,15 @@ class MtuChangedHandler(
     }
 
     /**
+     * Forgets the last MTU, once the central it belonged to is gone. Runs on the
+     * main thread, after any [publish] the GATT callback posted before it.
+     */
+    fun clear() {
+        if (Looper.myLooper() == Looper.getMainLooper()) mtu = null
+        else Handler(Looper.getMainLooper()).post { mtu = null }
+    }
+
+    /**
      * Called when the Flutter side starts listening for MTU change events.
      *
      * Stores the [eventSink] reference so that MTU updates can be sent.

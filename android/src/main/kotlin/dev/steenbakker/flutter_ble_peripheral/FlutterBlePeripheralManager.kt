@@ -27,6 +27,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.edit
@@ -311,9 +313,12 @@ class FlutterBlePeripheralManager(
                     subscriptionChangedHandler?.publish(uuid, subscribed, anySubscribed)
                 }
                 // What was queued for a characteristic a central left is not
-                // for it any more, even if it subscribes again later.
+                // for it any more, even if it subscribes again later. This may
+                // run on a binder thread, and sendData uses the queues on main.
                 gattServerCallback!!.onUnsubscribed = { device, uuid ->
-                    notifyQueues[device.address]?.removeAll { it.first == uuid }
+                    val address = device.address
+                    val drop = { notifyQueues[address]?.removeAll { it.first == uuid } }
+                    if (Looper.myLooper() == Looper.getMainLooper()) drop() else Handler(Looper.getMainLooper()).post { drop() }
                 }
                 gattServerCallback!!.stateWithoutCentrals = { stateWithoutCentrals() }
             }
@@ -462,6 +467,8 @@ class FlutterBlePeripheralManager(
             notifyQueues.clear()
             notifyInFlight.clear()
             lastSentValues.clear()
+            mtuChangedHandler?.clear()
+            subscriptionChangedHandler?.clear()
             Log.i(TAG, "GATT server closed")
         } catch (e: Exception) {
             Log.e(TAG, "Error closing GATT server: ${e.message}")

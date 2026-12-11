@@ -72,11 +72,20 @@ class SubscriptionChangedHandler(
         // starts from the current state rather than the next change.
         val current = synchronized(subscribed) { subscribed.toMap() to anySubscribed }
         for ((uuid, isSubscribed) in current.first) {
+            if (!isSubscribed) continue
             eventSink?.success(mapOf(
                 "characteristicUuid" to uuid.toString(),
-                "subscribed" to isSubscribed,
+                "subscribed" to true,
                 "anySubscribed" to current.second,
             ))
+        }
+    }
+
+    /** Forgets every subscription, once the GATT server is closed. */
+    fun clear() {
+        synchronized(subscribed) {
+            subscribed.clear()
+            anySubscribed = false
         }
     }
 
