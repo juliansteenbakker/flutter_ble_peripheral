@@ -576,10 +576,17 @@ class FlutterBlePeripheralPlugin :
     }
 
     /**
-     * Check if device supports Bluetooth feature.
+     * Whether the device can advertise over BLE.
+     *
+     * The chipset only answers isMultipleAdvertisementSupported while the adapter
+     * is on, and reports false while it is off, so with Bluetooth off the answer
+     * rests on the BLE feature alone rather than calling the device unsupported.
      */
     private fun handleIsSupported(result: MethodChannel.Result) {
-        val isSupported = context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+        val hasBle = context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) == true
+        val adapter = flutterBlePeripheralManager?.mBluetoothManager?.adapter
+        val isSupported = hasBle && adapter != null &&
+                (!adapter.isEnabled || adapter.isMultipleAdvertisementSupported)
         safeResult(result) {
             result.success(isSupported)
         }
