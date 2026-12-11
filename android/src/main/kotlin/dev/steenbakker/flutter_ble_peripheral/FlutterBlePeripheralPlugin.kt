@@ -430,23 +430,28 @@ class FlutterBlePeripheralPlugin :
             (arguments["setscannable"] as Boolean?)?.let { advertiseSettingsSet.setScannable(it) }
             (arguments["setsecondaryPhy"] as Int?)?.let { advertiseSettingsSet.setSecondaryPhy(it) }
             (arguments["settxPowerLevel"] as Int?)?.let { advertiseSettingsSet.setTxPowerLevel(it) }
-            // The Dart parameters default to non-connectable, which would leave the
-            // GATT service unreachable.
-            if (gattService != null && arguments["setconnectable"] != true) {
-                Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
-                advertiseSettingsSet.setConnectable(true)
-            }
             if (gattService != null) {
-                if (arguments["setlegacyMode"] == true) {
+                val legacy = arguments["setlegacyMode"] == true
+                // Android rejects an extended advertisement that is connectable and also
+                // anonymous or scannable, and without scanning a scan response is never seen.
+                if (!legacy && arguments["setanonymous"] == true) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service has to be connectable, so it cannot be anonymous")
+                }
+                if (!legacy && advertiseResponseData != null) {
+                    throw IllegalArgumentException(
+                        "An extended advertisement with a GATT service cannot be scannable, so it cannot carry a scan response; put that data in the advertisement itself")
+                }
+                // The Dart parameters default to non-connectable, which would leave the
+                // GATT service unreachable.
+                if (arguments["setconnectable"] != true) {
+                    Log.i(tag, "Advertising connectable, since a GATT service is only reachable that way")
+                    advertiseSettingsSet.setConnectable(true)
+                }
+                if (legacy) {
                     // A connectable legacy advertisement has to be scannable as well.
                     advertiseSettingsSet.setScannable(true)
                 } else if (arguments["setscannable"] == true) {
-                    // Android rejects an extended advertisement that is both connectable and
-                    // scannable, and without scanning the scan response would never be seen.
-                    if (advertiseResponseData != null) {
-                        throw IllegalArgumentException(
-                            "An extended advertisement with a GATT service cannot be scannable, so it cannot carry a scan response; put that data in the advertisement itself")
-                    }
                     Log.i(tag, "Advertising not scannable, since an extended advertisement cannot be both connectable and scannable")
                     advertiseSettingsSet.setScannable(false)
                 }
