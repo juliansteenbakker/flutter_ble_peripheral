@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.2](https://github.com/juliansteenbakker/flutter_ble_peripheral/compare/v3.2.1...v3.2.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **windows:** send the current subscriptions to a new listener ([#417](https://github.com/juliansteenbakker/flutter_ble_peripheral/issues/417)) ([b74eba3](https://github.com/juliansteenbakker/flutter_ble_peripheral/commit/b74eba3a21660b5e458dc12f3cca9ad46b193cfc))
+
 ## [3.2.1](https://github.com/juliansteenbakker/flutter_ble_peripheral/compare/v3.2.0...v3.2.1) (2026-12-11)
 
 
